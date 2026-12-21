@@ -15,7 +15,7 @@ Requires Node ≥ 22 (uses built-in `node:sqlite` — **zero dependencies, no
 cd ~/workspace/ayanfe-couples-app/app
 npm run seed     # demo couple: Tunde (Lagos) + Amara (Toronto)
 npm start        # http://localhost:4173
-npm test         # 10 tests: Ludo rules + full HTTP couple flow + gift webhook
+npm test         # 40 tests: Ludo + HTTP couple flow + gift webhook + location + full functional audit
 ```
 
 **Demo logins (local only):**
@@ -35,8 +35,8 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   production mode.
 - **Couple connect** — invite code (one partner only, enforced both ways),
   special names, relationship start date → days together, each partner's
-  city/country/timezone from a built-in list of 32 world cities, dual clock,
-  haversine distance ("8,926 km apart. Still us." for Lagos–Toronto).
+  city/state/country/timezone from the location picker below, dual clock,
+  haversine distance ("8,932 km apart. Still us." for Lagos–Toronto).
 - **Today** — daily question from a seeded bank of **64** specific questions,
   chosen deterministically per couple per day (in the user's timezone); both
   must answer before either sees the other's answer; streak counts consecutive
@@ -87,11 +87,25 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 - **Cover this date / goal money** — pledge an amount toward a planned date or
   shared goal (`POST /api/contributions`). Honest tracking only: Ayanfe holds
   no money in v1, the pledge is recorded and partners settle directly.
-- **Manual location** — signup and profile accept free-text city, optional
-  state/region, country, IANA time zone and currency alongside the 32-city
-  picker (validated server-side). Dual clocks/dates/budgets use it; distance
-  km shows only when both partners have known coordinates, otherwise it is
-  hidden with an honest note — never estimated.
+- **Location picker (country → state/region → city)** — signup and profile
+  pick country first, then state/region, then city, search-as-you-type over
+  an embedded dataset: **252 countries/territories, 3,803 states/regions,
+  34,514 cities/towns**, including **Nigeria complete — all 36 states + FCT,
+  every state capital and 485 towns** (5–24 per state). Each place carries
+  coordinates, IANA time zone and currency; distance is the real haversine
+  km between the two chosen places. Data: GeoNames
+  (https://www.geonames.org/), **CC BY 4.0** — attribution in
+  `data-geo/README.md`, `lib/geo.js` and `/api/geo/meta`; rebuild with
+  `scripts/build-geo.js`. API for the native app: `GET /api/geo/countries?q=`,
+  `/api/geo/states?country=NG&q=`, `/api/geo/cities?country=NG&state=Oyo&q=`,
+  `/api/geo/search?q=`, `/api/geo/meta` (public, cacheable). Signup/profile
+  accept `{geoId}` or `{countryCode, state, city}`; unknown/ambiguous places
+  are rejected, client-supplied coordinates are ignored.
+- **Manual location (fallback)** — anywhere not listed: free-text city,
+  optional state/region, country, IANA time zone and currency (validated
+  server-side). Dual clocks/dates/budgets use it; distance km shows only
+  when both partners have known coordinates, otherwise it is hidden with an
+  honest note — never estimated. Legacy `{city:'Lagos'}` clients still work.
 - **PWA** — manifest, icon, service worker caching only the app shell (API and
   letters always hit the network), mobile-first plum/burgundy + cream + gold,
   Cormorant Garamond + Outfit.
@@ -107,11 +121,24 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   isolated in `lib/db.js`; for production, swap that module for a `pg`-backed
   one with the same schema and set `DATABASE_URL`. The server warns if
   `DATABASE_URL` is set while still on SQLite.
-- **Email/push**: no transactional email (password reset, invites by email) or
-  push notifications yet — invite is code/link sharing, which fits WhatsApp.
+- **Email (password reset)**: flow is live — `POST /api/password/forgot`
+  (generic response, no enumeration, rate-limited) creates a hashed,
+  1-hour, single-use token; `POST /api/password/reset` sets the new
+  password and kills all sessions; UI has Forgot password + `/?reset=`
+  landing. Sending needs a provider: set `EMAIL_PROVIDER=resend|brevo`
+  + key + `EMAIL_FROM` (verified domain) — until then nothing is sent
+  and the server logs so honestly (`lib/mailer.js`). Invites stay
+  code/link sharing, which fits WhatsApp.
+- **Push**: subscription storage is live (`/api/push/subscribe`,
+  `/api/push/config`, service-worker push handler, discreet copy).
+  Sending is FCM-ready (`lib/push.js`): set `FCM_PROJECT_ID` +
+  `FCM_ACCESS_TOKEN` from the Firebase project in launch week; web
+  needs `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY` and the RFC 8291
+  web-push sender still to wire. Until then `sendToUser` returns
+  `{configured:false, sent:0}` — never faked.
 - **Realtime**: Ludo uses 3-second polling (feels live, survives bad network);
   websockets are a later upgrade.
-- **Content depth**: 64 questions, 32 cities, 15 date ideas — seeds to grow,
+- **Content depth**: 64 questions, 15 date ideas — seeds to grow,
   per concept (native-written per culture later).
 - No admin panel, no analytics, no weather/places APIs (concept v2+).
 
@@ -128,6 +155,12 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 | `NODE_ENV` | `production` → Secure cookies | — |
 | `SQUAD_SECRET_KEY` | Squad checkout (stub until set) | — |
 | `SQUAD_WEBHOOK_SECRET` | Squad webhook HMAC | — |
+| `APP_ORIGIN` | Base URL for password-reset links | request host |
+| `EMAIL_PROVIDER` | `resend` or `brevo` (password-reset mail) | — |
+| `RESEND_API_KEY` / `BREVO_API_KEY` | Email provider key | — |
+| `EMAIL_FROM` | Verified sender address | — |
+| `FCM_PROJECT_ID` / `FCM_ACCESS_TOKEN` | Firebase push sending | — |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Web push keys | — |
 
 ## Deploy
 
@@ -174,27 +207,29 @@ copy review, backups tested, `SEED_DEMO=0`.
 server.js          HTTP server, API routes, public letter page (no framework)
 lib/db.js          SQLite schema (Postgres-ready)
 lib/ludo.js        Pure Ludo rules engine (unit-tested)
-lib/content.js     Questions, cities, templates, date jar
+lib/content.js     Questions, templates, date jar (legacy 32 cities, deprecated)
+lib/geo.js         Location picker: search/resolve/distance over data-geo/
+data-geo/          Embedded GeoNames extract (CC BY 4.0) + README
+scripts/build-geo.js  Rebuild data-geo/ from GeoNames dumps
 public/            PWA shell: index.html, app.js (vanilla SPA), styles.css,
                    manifest.webmanifest, sw.js, icon.svg
 seed.js            Demo couple (lib/seed.js shared with SEED_DEMO boot seed)
 render.yaml        Render Blueprint (free-tier testing)
 Dockerfile         VPS image, /data volume, healthcheck
-test/              ludo.test.js (rules) + api.test.js (full HTTP flow)
+test/              ludo + api (full HTTP flow) + gift-webhook + games + location
+                   + audit (full functional audit, see ../launch/FUNCTIONAL-AUDIT.md)
 ```
 
-## Test results (21 Dec 2026, this machine)
+## Test results (21 Dec 2026, this machine, after functional audit)
 
 ```
-✔ full couple flow: register, connect, question reveal, goal, letter, ludo, care, premium stub
-✔ need six to leave base; no-move passes turn
-✔ capture sends opponent home and grants extra turn; safe square protects
-✔ exact finish required; home column; win detection
-✔ three consecutive sixes forfeit
-✔ illegal moves and wrong turn rejected
-✔ full simulated game terminates with a winner
-ℹ tests 7 · pass 7 · fail 0
+ℹ tests 40 · pass 40 · fail 0
 ```
+(10 original + 5 location picker + 25 audit: auth/CSRF/rate-limit, connect/
+unlink data deletion, cross-time-zone daily reveal, all 10 goal categories +
+402 gate, dates CRUD, letters + XSS, full Ludo game to finish over HTTP,
+Care privacy at every level, gift visibility/renewal consent, webhook
+signature/amount/replay, contributions, export/delete, password reset, push.)
 
 Also verified live by curl: seed → login → `/api/me` (Lagos–Toronto,
 8,926 km, 1,041 days together) → today's question → letter created, public
