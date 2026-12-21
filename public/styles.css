@@ -1,0 +1,43 @@
+*{box-sizing:border-box}body{margin:0;background:#2b0f1c;color:#f7ead9;font-family:Outfit,system-ui,sans-serif}
+#app{max-width:640px;margin:0 auto;padding:22px 16px 110px}
+h1,h2{font-family:'Cormorant Garamond',serif}h1{font-size:44px;margin:.1em 0}h2{font-size:30px;margin:.2em 0 .4em}
+.brand{text-align:center;padding:26px 0 6px}.brand .seal{width:66px;height:66px;border-radius:50%;margin:0 auto;
+background:radial-gradient(circle at 35% 30%,#a63d5e,#6d1f3c 70%);color:#f3d9a4;display:grid;place-items:center;
+font-family:'Cormorant Garamond',serif;font-size:32px;border:3px solid #d9a441}
+.tag{opacity:.85;font-style:italic;font-family:'Cormorant Garamond',serif;font-size:20px}
+.card{background:#fff8ec;color:#3d1428;border-radius:20px;padding:20px;margin:14px 0;box-shadow:0 14px 34px #0007}
+.card h2{color:#6d1f3c}.muted{opacity:.72;font-size:14px}.gold{color:#d9a441}
+label{display:block;font-weight:600;margin:14px 0 5px;font-size:14px}
+input,select,textarea{width:100%;padding:12px;border:1px solid #e3cdb4;border-radius:12px;font:inherit;background:#fff;color:#3d1428}
+button{padding:13px 20px;border:0;border-radius:999px;background:#6d1f3c;color:#f7ead9;font:600 16px Outfit;cursor:pointer;margin-top:14px}
+button.ghost{background:transparent;color:#f7ead9;border:1px solid #d9a441}
+button.small{padding:8px 14px;font-size:14px;margin-top:8px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
+.pill{display:inline-block;background:#6d1f3c;color:#f3d9a4;border-radius:999px;padding:3px 12px;font-size:13px;font-weight:600}
+.big{font-family:'Cormorant Garamond',serif;font-size:26px;line-height:1.3}
+#nav{position:fixed;bottom:0;left:0;right:0;background:#1e0a14ee;backdrop-filter:blur(8px);display:flex;justify-content:space-around;padding:10px 4px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #d9a44155;z-index:5}
+#nav button{background:none;margin:0;padding:6px 8px;font-size:12px;color:#f7ead9;opacity:.7}
+#nav button.on{opacity:1;color:#d9a441}
+#toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#fff8ec;color:#6d1f3c;padding:12px 20px;border-radius:999px;font-weight:600;box-shadow:0 10px 30px #0008;display:none;z-index:9;max-width:92vw;text-align:center}
+/* Ludo board */
+.board{display:grid;grid-template-columns:repeat(15,1fr);gap:1px;background:#e3cdb4;border:3px solid #6d1f3c;border-radius:12px;overflow:hidden;aspect-ratio:1}
+.cell{background:#fffdf6;display:grid;place-items:center;font-size:11px;min-height:0;position:relative}
+.cell.base0{background:#f6d9e2}.cell.base1{background:#d9e4f6}.cell.home0{background:#a63d5e}.cell.home1{background:#3c5a8a}
+.cell.safe{background:#f3d9a4}.cell.centre{background:#6d1f3c;color:#f3d9a4;font-family:'Cormorant Garamond',serif}
+.piece{width:78%;height:78%;border-radius:50%;border:2px solid #fff;box-shadow:0 2px 5px #0006;display:grid;place-items:center;color:#fff;font-weight:700;font-size:10px;cursor:pointer}
+.piece.p0{background:#c22a52}.piece.p1{background:#2a5ac2}.piece.legal{outline:3px solid #d9a441;animation:pulse 1s infinite}
+@keyframes pulse{50%{transform:scale(1.14)}}
+.dice{font-size:52px;line-height:1}.log{max-height:130px;overflow:auto;font-size:13px;opacity:.85}
+a{color:#a63d5e;font-weight:600}.dark a{color:#d9a441}
+.progress{height:10px;background:#e3cdb4;border-radius:99px;overflow:hidden}.progress i{display:block;height:100%;background:#a63d5e}
+.choice{display:flex;gap:8px;align-items:center;background:#fff;border:1px solid #e3cdb4;border-radius:12px;padding:12px;font-weight:600}
+.choice input{width:auto}
+.gift-reveal{text-align:center;border:2px solid #d9a441}
+.gift-reveal .seal-sm{width:56px;height:56px;border-radius:50%;margin:0 auto 8px;background:radial-gradient(circle at 35% 30%,#a63d5e,#6d1f3c 70%);color:#f3d9a4;display:grid;place-items:center;font-family:'Cormorant Garamond',serif;font-size:28px;border:3px solid #d9a441}
+.line-chip{display:block;width:100%;text-align:left;background:#fff;color:#6d1f3c;border:1px solid #e3cdb4;font-weight:500;margin-top:8px}
+button.ghost-dark{background:transparent;color:#6d1f3c;border:1px solid #d9a441}
+.hearts{position:relative;overflow:hidden}
+.hearts::before,.hearts::after{content:"♥ ♥ ♥ ♥ ♥";position:absolute;top:6px;color:#c22a5244;font-size:22px;letter-spacing:14px;animation:floatHearts 3s ease-in-out infinite alternate}
+.hearts::before{left:10px}.hearts::after{right:10px;animation-delay:1s}
+@keyframes floatHearts{from{transform:translateY(0)}to{transform:translateY(10px)}}
