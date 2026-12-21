@@ -41,3 +41,8 @@ button.ghost-dark{background:transparent;color:#6d1f3c;border:1px solid #d9a441}
 .hearts::before,.hearts::after{content:"♥ ♥ ♥ ♥ ♥";position:absolute;top:6px;color:#c22a5244;font-size:22px;letter-spacing:14px;animation:floatHearts 3s ease-in-out infinite alternate}
 .hearts::before{left:10px}.hearts::after{right:10px;animation-delay:1s}
 @keyframes floatHearts{from{transform:translateY(0)}to{transform:translateY(10px)}}
+/* Location picker (country -> state -> city) */
+.geo-results{max-height:220px;overflow:auto}
+.geo-opt{display:block;width:100%;text-align:left;background:#fff;color:#3d1428;border:1px solid #e3cdb4;border-radius:10px;padding:10px 12px;margin-top:6px;font:500 15px Outfit,sans-serif;cursor:pointer}
+.geo-opt:hover,.geo-opt:focus{border-color:#d9a441;background:#fff8ec}
+input:disabled{opacity:.55}

@@ -16,6 +16,75 @@ const TZ_LIST=(()=>{ try{ return Intl.supportedValuesOf('timeZone'); }catch{ ret
 const CUR_LIST=['NGN','GHS','KES','ZAR','GBP','USD','EUR','CAD','AUD','INR','BRL','PHP','AED','JPY','CHF','SEK','NZD'];
 const tzOptions=sel=>TZ_LIST.map(t=>`<option ${t===sel?'selected':''}>${esc(t)}</option>`).join('');
 const curOptions=sel=>[...new Set([sel,...CUR_LIST].filter(Boolean))].map(c=>`<option ${c===sel?'selected':''}>${esc(c)}</option>`).join('');
+// Location picker: country -> state/region -> city, search-as-you-type over
+// /api/geo/* (252 countries, every Nigerian state + town, 34k+ world cities).
+// Manual free-text remains the fallback for anywhere not listed.
+const LOC={}; // pfx -> {country,state,city,results:{}}
+const pickerHtml=(pfx,u={})=>`<div id="${pfx}-cityrow">
+  <label>Your country</label>
+  <input id="${pfx}-country" autocomplete="off" placeholder="Start typing — e.g. Nigeria, Canada, Ghana"
+    value="${esc(!u.customLocation&&u.country?u.country:'')}"
+    oninput="geoType('${pfx}','country',this.value)" onfocus="geoType('${pfx}','country',this.value)">
+  <div id="${pfx}-country-results" class="geo-results"></div>
+  <label>Your state / region</label>
+  <input id="${pfx}-state" autocomplete="off" placeholder="Pick your country first"
+    value="${esc(!u.customLocation?(u.state||u.region||''):'')}" disabled
+    oninput="geoType('${pfx}','state',this.value)" onfocus="geoType('${pfx}','state',this.value)">
+  <div id="${pfx}-state-results" class="geo-results"></div>
+  <label>Your city / town</label>
+  <input id="${pfx}-city" autocomplete="off" placeholder="Then your city — e.g. Ibadan, Toronto"
+    value="${esc(!u.customLocation&&u.city?u.city:'')}" disabled
+    oninput="geoType('${pfx}','city',this.value)" onfocus="geoType('${pfx}','city',this.value)">
+  <div id="${pfx}-city-results" class="geo-results"></div>
+  <p class="muted" id="${pfx}-geo-note">Country first, then state, then city — so we can show your two clocks and the real distance between you.</p></div>`;
+function initPicker(pfx,u={}){ LOC[pfx]={country:null,state:null,city:null,results:{}};
+  if(u&&!u.customLocation&&u.countryCode){ LOC[pfx].country={code:u.countryCode,name:u.country};
+    LOC[pfx].state=u.state?{name:u.state}:null;
+    if(u.city) LOC[pfx].city={id:u.geoId||undefined,city:u.city,state:u.state,countryCode:u.countryCode};
+    const st=$('#'+pfx+'-state'),ct=$('#'+pfx+'-city');
+    if(st)st.disabled=false; if(ct)ct.disabled=false; } }
+const geoTimers={};
+window.geoType=(pfx,kind,q)=>{ clearTimeout(geoTimers[pfx+kind]);
+  geoTimers[pfx+kind]=setTimeout(()=>geoSearch(pfx,kind,q.trim()),kind==='city'?220:60); };
+async function geoSearch(pfx,kind,q){ const L=LOC[pfx]||(LOC[pfx]={country:null,state:null,city:null,results:{}});
+  const box=$('#'+pfx+'-'+kind+'-results'); if(!box) return;
+  try{ let items=[],label;
+    if(kind==='country'){ const d=await api('/api/geo/countries?limit=40&q='+encodeURIComponent(q));
+      items=d.countries;
+      if(!q){ const first=['NG','GH','KE','ZA','GB','US','CA','IN'];
+        items=[...items].sort((a,b)=>(first.indexOf(a.code)+99)%99-(first.indexOf(b.code)+99)%99); }
+      label=c=>`${esc(c.name)} <span class="muted">${esc(c.code)} · ${c.cityCount} towns/cities</span>`; }
+    else if(kind==='state'){ if(!L.country){ box.innerHTML=''; return; }
+      const d=await api('/api/geo/states?limit=80&country='+L.country.code+'&q='+encodeURIComponent(q));
+      items=[{name:'Any state / region',code:null,any:true},...d.states];
+      label=st=>st.any?'<b>Any state / region</b> <span class="muted">search every city</span>'
+        :`${esc(st.name)} <span class="muted">${st.cityCount} towns/cities</span>`; }
+    else { if(!L.country){ box.innerHTML=''; return; }
+      const st=L.state&&L.state.code?('&state='+encodeURIComponent(L.state.code)):'';
+      const d=await api('/api/geo/cities?limit=40&country='+L.country.code+st+'&q='+encodeURIComponent(q));
+      items=d.cities;
+      label=c=>`${esc(c.city)}${c.state?' <span class="muted">'+esc(c.state)+'</span>':''} <span class="muted">· ${esc(c.tz)}</span>`; }
+    L.results[kind]=items;
+    box.innerHTML=items.length?items.map((it,i)=>
+      `<button type="button" class="geo-opt" onclick="geoPick('${pfx}','${kind}',${i})">${label(it)}</button>`).join('')
+      :`<p class="muted">Nothing listed matches — check the spelling, or type your location manually below.</p>`;
+  }catch(e){ box.innerHTML=`<p class="muted">${esc(e.message)}</p>`; } }
+window.geoPick=(pfx,kind,i)=>{ const L=LOC[pfx],it=L.results[kind][i]; if(!it)return;
+  $('#'+pfx+'-'+kind+'-results').innerHTML='';
+  if(kind==='country'){ L.country=it; L.state=null; L.city=null;
+    $('#'+pfx+'-country').value=it.name;
+    const st=$('#'+pfx+'-state'),ct=$('#'+pfx+'-city');
+    st.value=''; st.disabled=it.stateCount===0;
+    st.placeholder=it.stateCount===0?'No states/regions listed — go straight to your city':'Start typing — e.g. Oyo, Ontario';
+    ct.value=''; ct.disabled=false; ct.placeholder='Start typing your city / town';
+    $('#'+pfx+'-geo-note').textContent=it.name+' — now your state/region (or any), then your city. Time zone and currency come with your city.';
+    if(it.stateCount>0) geoSearch(pfx,'state',''); }
+  else if(kind==='state'){ L.state=it.any?null:it; L.city=null;
+    $('#'+pfx+'-state').value=it.any?'Any state / region':it.name;
+    const ct=$('#'+pfx+'-city'); ct.value=''; ct.disabled=false; geoSearch(pfx,'city',''); }
+  else { L.city=it; $('#'+pfx+'-city').value=it.city;
+    if(it.state&&!L.state){ L.state={name:it.state,code:it.stateCode}; $('#'+pfx+'-state').value=it.state; }
+    $('#'+pfx+'-geo-note').textContent=`${it.city}${it.state?', '+it.state:''}, ${it.country} · ${it.tz} · ${it.currency||''} — distance to your love will be real kilometres.`; } };
 // Manual location fields, shared by signup + profile. Prefix keeps ids unique.
 const manualLocHtml=(pfx,u={})=>`<div id="${pfx}-manual" style="display:none">
   <label>Your city (type it — anywhere in the world)</label><input id="${pfx}-mcity" value="${esc(u.customLocation?u.city||'':'')}" placeholder="e.g. Osogbo, Stoke-on-Trent, Kingston">
@@ -24,10 +93,13 @@ const manualLocHtml=(pfx,u={})=>`<div id="${pfx}-manual" style="display:none">
   <label>Your time zone</label><select id="${pfx}-mtz">${tzOptions(u.tz||Intl.DateTimeFormat().resolvedOptions().timeZone)}</select>
   <label>Your currency</label><select id="${pfx}-mcurr">${curOptions(u.currency||'NGN')}</select>
   <p class="muted">Manual places get both clocks and local dates. Kilometres are shown only when both places are known — we never invent distance.</p></div>`;
-const readLoc=(pfx,listedCity)=>{ const manual=$('#'+pfx+'-manual')?.style.display!=='none';
-  return manual?{manualLocation:true,city:$('#'+pfx+'-mcity').value,region:$('#'+pfx+'-mregion').value,
-    country:$('#'+pfx+'-mcountry').value,tz:$('#'+pfx+'-mtz').value,currency:$('#'+pfx+'-mcurr').value}
-    :{city:listedCity}; };
+// Returns the location payload, or null when the picker is incomplete.
+const readLoc=pfx=>{ const manual=$('#'+pfx+'-manual')?.style.display!=='none';
+  if(manual) return {manualLocation:true,city:$('#'+pfx+'-mcity').value,region:$('#'+pfx+'-mregion').value,
+    country:$('#'+pfx+'-mcountry').value,tz:$('#'+pfx+'-mtz').value,currency:$('#'+pfx+'-mcurr').value};
+  const L=LOC[pfx];
+  if(!L||!L.country||!L.city) return null;
+  return {geoId:L.city.id||undefined,countryCode:L.country.code,state:L.city.state||L.state?.name||undefined,city:L.city.city}; };
 window.toggleManual=pfx=>{ const el=$('#'+pfx+'-manual'); const show=el.style.display==='none';
   el.style.display=show?'':'none'; const sel=$('#'+pfx+'-cityrow'); if(sel) sel.style.display=show?'none':''; };
 
@@ -59,28 +131,52 @@ window.acceptInvite=async()=>{ try{ await post('/api/couple/accept',{code:$('#co
   ME=await api('/api/me'); toast('Connected. Welcome home, you two. ♥'); render(); }catch(e){ toast(e.message); } };
 
 function authView(){ $('#nav').hidden=true;
-  const invite=new URLSearchParams(location.search).get('invite')||'';
+  const params=new URLSearchParams(location.search);
+  const invite=params.get('invite')||'';
+  if(params.get('reset')){ $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
+  <p class="tag">For the one you chose.</p></div>
+  <div class="card"><h2>Choose a new password</h2>
+  <label>New password</label><input id="newPassword" type="password" autocomplete="new-password" placeholder="8+ characters">
+  <button onclick="doReset()">Set my new password</button>
+  <p class="muted">This signs out every device. Then log in with your new password.</p></div>`;
+    return; }
   $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
   <p class="tag">Àyànfẹ́ — the one I specifically chose to love.</p></div>
   <div class="card"><h2 id="authTitle">Welcome home</h2>
   <div id="nameRow"><label>Your name</label><input id="name" autocomplete="name" placeholder="Tunde"></div>
   <label>Email</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com">
   <label>Password</label><input id="password" type="password" autocomplete="current-password" placeholder="8+ characters">
-  <div id="cityRow"><div id="reg-cityrow"><label>Your city</label><select id="city">${META.cities.map(c=>`<option>${esc(c.city)}</option>`).join('')}</select></div>
+  <div id="cityRow">${pickerHtml('reg')}
   <p class="muted">Not listed? <a href="#" onclick="event.preventDefault();toggleManual('reg')">Type your location manually</a> — any city, country, time zone and currency.</p>
   ${manualLocHtml('reg')}</div>
+  <div id="ageRow"><label class="choice"><input type="checkbox" id="ageConfirmed"> I confirm I am 18 or older</label></div>
   <button id="authBtn" onclick="doAuth()">Create our home</button>
-  <p class="muted"><a href="#" onclick="toggleAuth(event)" id="toggle">Already have an account? Log in</a></p>
+  <p class="muted"><a href="#" onclick="toggleAuth(event)" id="toggle">Already have an account? Log in</a>
+  · <a href="#" onclick="forgotPassword(event)">Forgot password?</a></p>
   ${invite?`<p class="pill">Invite code ${esc(invite)} ready — connect after signing up</p>`:''}
   <p class="muted">18+ only. Private by design: exactly two people, no strangers, no ads.</p></div>`;
-  window._mode='register'; }
+  window._mode='register'; initPicker('reg'); }
 window.toggleAuth=e=>{ e.preventDefault(); window._mode=window._mode==='register'?'login':'register';
   const reg=window._mode==='register';
   $('#nameRow').style.display=reg?'':'none'; $('#cityRow').style.display=reg?'':'none';
+  $('#ageRow').style.display=reg?'':'none';
   $('#authBtn').textContent=reg?'Create our home':'Log in';
   $('#toggle').textContent=reg?'Already have an account? Log in':'New here? Create an account'; };
+window.forgotPassword=async e=>{ e.preventDefault();
+  const email=$('#email').value.trim();
+  if(!email) return toast('Type your email first, then tap Forgot password.');
+  try{ const d=await post('/api/password/forgot',{email}); toast(d.message); }
+  catch(err){ toast(err.message); } };
+window.doReset=async()=>{ try{
+  const token=new URLSearchParams(location.search).get('reset');
+  const d=await post('/api/password/reset',{token,newPassword:$('#newPassword').value});
+  toast(d.message); history.replaceState(null,'','/'); render();
+  }catch(e){ toast(e.message); } };
 window.doAuth=async()=>{ try{
-  if(window._mode==='register') await post('/api/register',{name:$('#name').value,email:$('#email').value,password:$('#password').value,...readLoc('reg',$('#city').value)});
+  if(window._mode==='register'){ const loc=readLoc('reg');
+    if(!loc) throw new Error('Pick your country, then state, then city — or type your location manually.');
+    if(!$('#ageConfirmed').checked) throw new Error('Ayanfe is 18+ — please confirm your age.');
+    await post('/api/register',{name:$('#name').value,email:$('#email').value,password:$('#password').value,ageConfirmed:true,...loc}); }
   else await post('/api/login',{email:$('#email').value,password:$('#password').value});
   ME=await api('/api/me');
   const invite=new URLSearchParams(location.search).get('invite');
@@ -91,8 +187,8 @@ const header=()=>`<div class="row" style="align-items:baseline"><h1 style="flex:
 <span class="pill">${ME.daysTogether!=null?ME.daysTogether+' days together ♥':'us ♥'}</span></div>
 <p class="muted">${esc(ME.user.special_name||ME.user.name)} &amp; ${esc(ME.partner?.special_name||ME.partner?.name||'—')}
 ${ME.distanceKm!=null?` · ${ME.distanceKm.toLocaleString()} km apart. Still us.`:(ME.partner?' · two clocks, one home ♥':'')}
-<br>${esc(ME.user.city||'')}${ME.user.region?', '+esc(ME.user.region):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.user.tz})})
-${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.region?', '+esc(ME.partner.region):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.partner.tz})})`:''}</p>`;
+<br>${esc(ME.user.city||'')}${ME.user.state||ME.user.region?', '+esc(ME.user.state||ME.user.region):''}${ME.user.country?', '+esc(ME.user.country):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.user.tz})})
+${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.state||ME.partner.region?', '+esc(ME.partner.state||ME.partner.region):''}${ME.partner.country?', '+esc(ME.partner.country):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.partner.tz})})`:''}</p>`;
 
 async function todayView(){ if(needPartner())return;
   $('#app').innerHTML=header()+'<div class="card">Loading today…</div>';
@@ -113,6 +209,7 @@ window.answerToday=async()=>{ try{ await post('/api/today/answer',{answer:$('#an
 
 async function goalsView(){ if(needPartner())return;
   const d=await api('/api/goals').catch(e=>({goals:[],reviews:[],err:e.message}));
+  d.goals.forEach(g=>window._titles['goal:'+g.id]=g.title);
   $('#app').innerHTML=header()+`<div class="card"><h2>Our goals</h2>
   <p class="muted">Free keeps 3 active goals. <span class="gold">Premium</span> unlocks unlimited.</p>
   ${d.goals.map(g=>{ const last=g.checkins[0]; return `<div style="border-top:1px solid #e3cdb4;padding:12px 0">
@@ -124,7 +221,7 @@ async function goalsView(){ if(needPartner())return;
     <input id="note-${g.id}" placeholder="Note"></div>
     <button class="small" onclick="checkin(${g.id})">Check in</button>
     <button class="small" onclick="doneGoal(${g.id})">Mark done 🎉</button>
-    <button class="small" onclick="contribute('goal',${g.id},'${esc(g.title).replace(/'/g,'')}')">Put money toward this goal ♥</button>`}</div>`; }).join('')||'<p>No goals yet. Start with a template below.</p>'}
+    <button class="small" onclick="contribute('goal',${g.id})">Put money toward this goal ♥</button>`}</div>`; }).join('')||'<p>No goals yet. Start with a template below.</p>'}
   </div>
   <div class="card"><h2>New goal</h2>
   <label>Template</label><select id="tpl" onchange="useTpl()"><option value="">— custom —</option>
@@ -145,6 +242,7 @@ window.weeklyReview=async()=>{ try{ await post('/api/weekly-review',{grateful:$(
 
 async function datesView(){ if(needPartner())return;
   const d=await api('/api/dates');
+  d.plans.forEach(pn=>window._titles['date:'+pn.id]=pn.title);
   $('#app').innerHTML=header()+`<div class="card"><h2>Date jar 🫙</h2><p class="big">${esc(d.jar)}</p>
   <button class="small" onclick="render()">Shake the jar again</button></div>
   <div class="card"><h2>Planned dates</h2>
@@ -152,7 +250,8 @@ async function datesView(){ if(needPartner())return;
     return `<p><b>${esc(pn.title)}</b> ${pn.place?'· '+esc(pn.place):''}<br>
     <span class="muted">${pn.when_at?new Date(pn.when_at).toLocaleString():''} ${days!=null?(days>=0?`· in ${days} day${days===1?'':'s'} ♥`:'· done ♥'):''}
     ${pn.budget?`· budget ${esc(pn.currency)} ${(+pn.budget).toLocaleString()}`:''} ${esc(pn.note||'')}</span>
-    <br><button class="small" onclick="contribute('date',${pn.id},'${esc(pn.title).replace(/'/g,'')}')">Cover this date ♥</button></p>`; }).join('')||'<p>Nothing planned. Fix that below.</p>'}
+    <br><button class="small" onclick="contribute('date',${pn.id})">Cover this date ♥</button>
+    <button class="small" onclick="deleteDate(${pn.id})">Remove</button></p>`; }).join('')||'<p>Nothing planned. Fix that below.</p>'}
   </div>
   <div class="card"><h2>Plan a date</h2>
   <label>Title</label><input id="dtitle" placeholder="Suya & a film / video-call dinner">
@@ -161,9 +260,15 @@ async function datesView(){ if(needPartner())return;
   <div class="row"><div><label>Budget</label><input id="dbudget" type="number"></div>
   <div><label>Currency</label><select id="dcurr">${curOptions(ME.user.currency||'NGN')}</select></div></div>
   <label>Note</label><input id="dnote"><button onclick="addDate()">Plan it ♥</button></div>`; }
-window.contribute=async(kind,id,title)=>{ const amt=prompt(`How much (${ME.user.currency||'NGN'}) are you covering for “${title}”?\nThis records your pledge here — you send the money to ${partnerName()} directly. Ayanfe holds no money and charges nothing.`);
+// Titles are never interpolated into inline handlers (stored-XSS via a title
+// containing a quote); the prompt looks the title up from the last fetch.
+window._titles={};
+window.contribute=async(kind,id)=>{ const title=window._titles[kind+':'+id]||(kind==='goal'?'this goal':'this date');
+  const amt=prompt(`How much (${ME.user.currency||'NGN'}) are you covering for “${title}”?\nThis records your pledge here — you send the money to ${partnerName()} directly. Ayanfe holds no money and charges nothing.`);
   if(!amt) return; try{ const d=await post('/api/contributions',{kind,ref_id:id,amount:+amt,currency:ME.user.currency||'NGN'});
   toast(d.note); }catch(e){ toast(e.message); } };
+window.deleteDate=async id=>{ if(!confirm('Remove this planned date?'))return;
+  try{ await api(`/api/dates/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
 window.addDate=async()=>{ try{ await post('/api/dates',{title:$('#dtitle').value,place:$('#dplace').value,
   when_at:$('#dwhen').value?new Date($('#dwhen').value).toISOString():null,budget:$('#dbudget').value,
   currency:$('#dcurr').value,note:$('#dnote').value}); render(); }catch(e){ toast(e.message); } };
@@ -310,7 +415,7 @@ async function careView(){ const mine=await api('/api/care');
   ${esc(mine.estimateNote)}</p>
   <label>Period started</label><input id="careDate" type="date">
   <button onclick="logCare()">Log start</button>
-  <p>${mine.logs.map(l=>`• ${esc(l.start_date)}`).join('<br>')||'No logs yet.'}</p>
+  <p>${mine.logs.map(l=>`• ${esc(l.start_date)} <button class="small" onclick="deleteCareLog(${l.id})">delete</button>`).join('<br>')||'No logs yet.'}</p>
   ${mine.predictions.length?`<p>Next expected (estimate): <b>${mine.predictions.map(esc).join(' · ')}</b></p>`:''}
   <label>What my partner sees</label>
   <select id="sharing">
@@ -321,6 +426,8 @@ async function careView(){ const mine=await api('/api/care');
   <div><label>Period length</label><input id="periodLen" type="number" value="${mine.settings.period_len}"></div></div>
   <button onclick="saveCare()">Save sharing</button></div>${partnerHtml}`; }
 window.logCare=async()=>{ try{ await post('/api/care/log',{start_date:$('#careDate').value}); render(); }catch(e){ toast(e.message); } };
+window.deleteCareLog=async id=>{ if(!confirm('Delete this log?'))return;
+  try{ await api(`/api/care/log/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
 window.saveCare=async()=>{ try{ await api('/api/care/settings',{method:'PATCH',body:{sharing:$('#sharing').value,cycle_len:+$('#cycleLen').value,period_len:+$('#periodLen').value}});
   toast('Saved. Your body, your rules. 🌙'); render(); }catch(e){ toast(e.message); } };
 
@@ -331,7 +438,7 @@ async function usView(){ const u=ME.user;
   const giftRows=prem.gifts.map(g=>`<p class="muted">${g.mine?(g.kind==='gift'?`You gifted ${esc(g.recipientName||partnerName())}`:'You paid for us')
       :`${esc(g.payerName||partnerName())} ${g.kind==='gift'?'gifted you Premium':'paid for you both'}`}
     · ${g.plan} · ${esc(g.currency)} ${g.amount.toLocaleString()} · <b>${esc(g.status.replace('_',' '))}</b>
-    ${g.expiresAt?`· until ${new Date(g.expiresAt).toLocaleDateString()}`:''} · renewal: ${esc(g.renewal)}
+    ${g.expiresAt?`· until ${new Date(g.expiresAt).toLocaleDateString()}`:''} · renewal: ${esc(g.renewal==='partner_pending'?'asking partner (only if they accept)':g.renewal)}
     ${g.mine&&['pending_payment','active'].includes(g.status)?`<button class="small" onclick="cancelGift(${g.id})">${g.status==='pending_payment'?'Cancel':'Stop renewal'}</button>`:''}
     ${g.forMe&&g.renewal!=='partner'&&g.status==='active'?`<button class="small" onclick="takeOverRenewal(${g.id})">I'll renew it next time ♥</button>`:''}</p>`).join('');
   $('#app').innerHTML=header()+`
@@ -343,8 +450,8 @@ async function usView(){ const u=ME.user;
   <div class="card"><h2>Us</h2>
   <label>My name</label><input id="pname" value="${esc(u.name)}">
   <label>What my love calls me (special name)</label><input id="pspecial" value="${esc(u.special_name||'')}" placeholder="e.g. My Chosen One">
-  <div id="prof-cityrow"><label>My city</label><select id="pcity">${META.cities.map(c=>`<option ${c.city===u.city?'selected':''}>${esc(c.city)}</option>`).join('')}</select></div>
-  <p class="muted">${u.customLocation?`Your place: <b>${esc(u.city)}${u.region?', '+esc(u.region):''}, ${esc(u.country||'')}</b> · ${esc(u.tz)} · ${esc(u.currency)}<br>`:''}
+  ${pickerHtml('prof',u)}
+  <p class="muted">${u.city?`Your place: <b>${esc(u.city)}${u.state||u.region?', '+esc(u.state||u.region):''}, ${esc(u.country||'')}</b> · ${esc(u.tz)} · ${esc(u.currency)}${u.customLocation?' · manual (no kilometres until you pick country/state/city)':''}<br>`:''}
   Not listed, or moved? <a href="#" onclick="event.preventDefault();toggleManual('prof')">Type your location manually</a></p>
   ${manualLocHtml('prof',u)}
   <label>Relationship start date</label><input id="pstart" type="date" value="${esc(ME.couple?.start_date||'')}">
@@ -370,14 +477,17 @@ async function usView(){ const u=ME.user;
   ${giftRows?`<h3>Payments &amp; gifts</h3>${giftRows}`:''}</div>
   <div class="card"><h2>Privacy</h2>
   <p class="muted">City-level location only, no GPS tracking, care data private by default, nothing sold, no ads in your home.</p>
+  <button class="small" onclick="enableNotifications()">Turn on notifications 🔔</button>
   <button class="small" onclick="location.href='/api/export'">Export my data</button>
   ${ME.partner?`<button class="small" onclick="unlink()">Unlink partner</button>`:''}
   <button class="small" onclick="deleteAccount()">Delete my account</button>
   <button class="small" onclick="logout()">Log out</button></div>`;
-  if(u.customLocation) toggleManual('prof');
+  initPicker('prof',u); if(u.customLocation) toggleManual('prof');
   if(!ME.partner){ const keep=$('#app').innerHTML; needPartner();
     $('#app').innerHTML+='<div class="dark">'+keep+'</div>'; } }
-window.saveProfile=async()=>{ try{ await api('/api/profile',{method:'PATCH',body:{name:$('#pname').value,special_name:$('#pspecial').value,...readLoc('prof',$('#pcity').value)}});
+window.saveProfile=async()=>{ try{ const loc=readLoc('prof');
+  if(!loc) throw new Error('Pick your country, then state, then city — or type your location manually.');
+  await api('/api/profile',{method:'PATCH',body:{name:$('#pname').value,special_name:$('#pspecial').value,...loc}});
   if(ME.couple) await api('/api/couple',{method:'PATCH',body:{start_date:$('#pstart').value||null}});
   ME=await api('/api/me'); toast('Saved ♥'); render(); }catch(e){ toast(e.message); } };
 window.checkout=async plan=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
@@ -396,5 +506,21 @@ window.unlink=async()=>{ if(prompt('Type UNLINK to disconnect from your partner.
 window.deleteAccount=async()=>{ if(prompt('Type DELETE to permanently delete your account and data.')!=='DELETE')return;
   try{ await api('/api/account',{method:'DELETE',body:{confirm:'DELETE'}}); location.reload(); }catch(e){ toast(e.message); } };
 window.logout=async()=>{ try{ await post('/api/logout'); }catch{} location.reload(); };
+// Push: subscription is stored server-side now; sending switches on when
+// FCM/VAPID keys land in launch week (server says so honestly via config).
+window.enableNotifications=async()=>{ try{
+  if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window))
+    return toast('Notifications need the installed app on this device.');
+  const cfg=await api('/api/push/config');
+  if(!cfg.vapidPublicKey) return toast('Notifications are being wired up — your home is saved, nothing to do yet.');
+  const perm=await Notification.requestPermission();
+  if(perm!=='granted') return toast('No problem — notifications stay off.');
+  const reg=await navigator.serviceWorker.ready;
+  const key=Uint8Array.from(atob(cfg.vapidPublicKey.replace(/-/g,'+').replace(/_/g,'/')),
+    c=>c.charCodeAt(0));
+  const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+  await post('/api/push/subscribe',{endpoint:sub.endpoint,keys:sub.toJSON().keys,platform:'web'});
+  toast('Notifications on 🔔 Discreet ones: “You have something from your love.”');
+  }catch(e){ toast(e.message); } };
 
 boot().catch(e=>{ $('#app').innerHTML='<div class="card">Could not load Ayanfe. '+esc(e.message)+'</div>'; });
