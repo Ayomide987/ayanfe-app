@@ -1,0 +1,28 @@
+# Ayanfe — Render Blueprint (TESTING deploy; Alonge approved 21 Dec 2026)
+# Free tier warning: disk is ephemeral and the service sleeps — SQLite data
+# (accounts, letters, Ludo games) can vanish on redeploy/restart. Testing only.
+# Real couples need a VPS with a persistent disk, or the Postgres swap.
+services:
+  - type: web
+    name: ayanfe-app
+    runtime: node
+    plan: free
+    buildCommand: "true"          # zero dependencies, nothing to build
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATA_DIR
+        value: /tmp/ayanfe-data   # ephemeral on free tier — testing only
+      - key: SEED_DEMO
+        value: "1"                # demo couple for testing; set 0 for real users
+      # Squad keys: add in Render dashboard later, never commit them.
+      # - key: SQUAD_SECRET_KEY
+      #   sync: false
+      # - key: SQUAD_WEBHOOK_SECRET
+      #   sync: false
