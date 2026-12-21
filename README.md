@@ -15,7 +15,7 @@ Requires Node ≥ 22 (uses built-in `node:sqlite` — **zero dependencies, no
 cd ~/workspace/ayanfe-couples-app/app
 npm run seed     # demo couple: Tunde (Lagos) + Amara (Toronto)
 npm start        # http://localhost:4173
-npm test         # 7 tests: Ludo rules + full HTTP couple flow
+npm test         # 10 tests: Ludo rules + full HTTP couple flow + gift webhook
 ```
 
 **Demo logins (local only):**
@@ -53,21 +53,45 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   questions. Public wax-seal page at `/l/:slug` opens **without an account**,
   answers post back, creator sees them in the Letters tab. OpenGraph tags for
   WhatsApp previews. Copy-link button included.
-- **Ludo** — real rules, server-authoritative, dice rolled on the server:
-  2 players × 4 pieces, 6 to leave base, capture to base, safe squares
+- **Ludo, romantic** — real rules, server-authoritative, dice rolled on the
+  server: 2 players × 4 pieces, 6 to leave base, capture to base, safe squares
   (starts + stars), home column, exact roll to finish, extra turn on
   6/capture/home, three consecutive sixes forfeit the turn. Both accounts play
-  from different browsers; the board polls every 3 s. Taunt chat included.
-  House rules are documented in `lib/ludo.js` and unit-tested.
+  from different browsers; the board polls every 3 s. House rules in
+  `lib/ludo.js`, unit-tested. On top: **romantic lines** (preset categories —
+  capture/flirty/sweet/teasing/encouragement/winning/losing — tap to send,
+  plus free text; generic taunt chat removed), **romantic stakes** chosen
+  before play ("winner chooses our next date"), **game library** (finished
+  games saved with winner/score/stake/captures, win counts, win streaks, best
+  moments), **rematch** (ask → partner accepts, loser goes first), winner
+  celebration letter with floating hearts, and **save to Memories**
+  (`memories` table, `/api/memories`).
 - **Care** — log period start, cycle/period length, next-3 predictions
   labelled *"estimate only, not medical/contraception advice"*. Sharing is
   **private by default**; she chooses nothing / next date only / date +
   gentle partner reminders. Partner endpoint enforces it server-side.
-- **Premium paywall UI** — ₦1,000/month, ₦10,000/year, "one pays, both
-  unlock", free tier genuinely usable, gates marked. **Squad is stubbed
-  cleanly**: checkout returns `501 not configured` until `SQUAD_SECRET_KEY`
-  exists; webhook verifies an HMAC signature when `SQUAD_WEBHOOK_SECRET` is
-  set. No fake success anywhere.
+- **Premium + pay for your partner** — ₦1,000/month, ₦10,000/year, "one pays,
+  both unlock" (premium state is couple-wide). Checkout offers **Pay for us**
+  or **Gift Premium to [partner's special name]** with gift message, surprise
+  letter reveal (hidden from the recipient until payment activates it) or
+  quiet unlock, exact expiry, and renewal owner (payer / none / partner only
+  if the partner personally accepts takeover — payer cannot assign it, partner
+  is never charged for a gift). Cancel: pending cancels now, active runs to
+  expiry with renewal stopped. **Squad is stubbed cleanly**: checkout saves a
+  `pending_payment` gift and returns `501 not configured` until
+  `SQUAD_SECRET_KEY` exists — nothing charged, no fake Premium. The webhook
+  verifies the HMAC signature and, on a verified success event naming a
+  pending gift, activates it for both partners (payload shape to re-verify in
+  Squad sandbox). Store builds must use Play Billing / Apple IAP in-app;
+  gift checkout is web/Squad inside store rules.
+- **Cover this date / goal money** — pledge an amount toward a planned date or
+  shared goal (`POST /api/contributions`). Honest tracking only: Ayanfe holds
+  no money in v1, the pledge is recorded and partners settle directly.
+- **Manual location** — signup and profile accept free-text city, optional
+  state/region, country, IANA time zone and currency alongside the 32-city
+  picker (validated server-side). Dual clocks/dates/budgets use it; distance
+  km shows only when both partners have known coordinates, otherwise it is
+  hidden with an honest note — never estimated.
 - **PWA** — manifest, icon, service worker caching only the app shell (API and
   letters always hit the network), mobile-first plum/burgundy + cream + gold,
   Cormorant Garamond + Outfit.
