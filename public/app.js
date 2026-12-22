@@ -6,7 +6,7 @@ const nextGen=()=>++GEN, isGen=g=>g===GEN;
 function focusHeading(force){ if(!force&&!_wantFocus) return; _wantFocus=false;
   const h=document.querySelector('#app h1, #app h2'); if(h){ h.tabIndex=-1; h.focus({preventScroll:true}); } }
 const loadingHtml=msg=>header()+`<div class="card" role="status" aria-live="polite"><h2>${esc(msg)}</h2><p class="muted">One moment, my love…</p></div>`;
-const errorHtml=(msg)=>header()+`<div class="card" role="alert"><h2>That didn't load</h2>
+const errorHtml=(msg)=>header()+`<div class="card" role="alert" data-load-error="1"><h2>That didn't load</h2>
   <p>${esc(friendlyError(msg))}</p><button type="button" onclick="render()">Try again</button></div>`;
 function friendlyError(msg){ const m=String(msg||'Something went wrong.');
   if(/failed to fetch|networkerror|load failed|network request failed/i.test(m))
@@ -17,15 +17,20 @@ function friendlyError(msg){ const m=String(msg||'Something went wrong.');
     return "Payments aren't open just yet — nothing was charged. Your choice is saved as pending, and we'll let you know as soon as checkout opens.";
   return m.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g,'').replace(/\s{2,}/g,' ').trim()||'Something went wrong.'; }
 async function copyText(text,okMsg){ try{ await navigator.clipboard.writeText(text); toast(okMsg||'Copied 💌'); return true; }
-  catch{ try{ const ta=document.createElement('textarea'); ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
+  catch{ try{ const prevFocus=document.activeElement;
+      const ta=document.createElement('textarea'); ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
+      ta.setAttribute('aria-hidden','true'); ta.tabIndex=-1;
       document.body.appendChild(ta); ta.select(); const ok=document.execCommand('copy'); ta.remove();
+      if(prevFocus&&document.body.contains(prevFocus)) prevFocus.focus({preventScroll:true});
       toast(ok?(okMsg||'Copied 💌'):'Copy failed — long-press the link to copy it.'); return ok; }
     catch{ toast('Copy failed — long-press the link to copy it.'); return false; } } }
 window.copyText=copyText;
 const fmtDate=v=>{ if(!v) return '—'; const m=String(v).match(/^(\d{4})-(\d{2})-(\d{2})/);
   const d=m?new Date(+m[1],+m[2]-1,+m[3]):new Date(v);
   return isNaN(d)?String(v):d.toLocaleDateString([],{weekday:'short',day:'numeric',month:'short',year:'numeric'}); };
-function toast(msg){ if(!msg) return; const t=$('#toast'); t.textContent=msg;
+function toast(msg){ if(!msg) return; const t=$('#toast');
+  if(t.textContent===msg) t.textContent=''; // same text again must re-announce
+  t.textContent=msg;
   t.style.visibility='visible'; t.style.opacity='1';
   clearTimeout(t._h); t._h=setTimeout(()=>{ t.style.opacity='0'; t.style.visibility='hidden'; },Math.min(9000,3400+String(msg).length*45)); }
 async function api(path,opts={}){ let csrf=document.cookie.match(/ay_csrf=([^;]+)/)?.[1]||'';
@@ -51,6 +56,38 @@ const dayLabel=(when,now=new Date())=>{ const d=new Date(when); if(isNaN(d)) ret
   const days=Math.round((start(d)-start(now))/864e5);
   return days===0?'· today ♥':days===1?'· tomorrow ♥':days>1?`· in ${days} days ♥`:'· done ♥'; };
 const partnerName=()=>ME.partner?.special_name||ME.partner?.name||'your love';
+// Local (device) calendar today for date-input max: toISOString() is UTC, so
+// a user at UTC+14 could not pick their own today until UTC caught up.
+const todayLocal=(now=new Date())=>now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')
+  +'-'+String(now.getDate()).padStart(2,'0');
+// A stored time zone the runtime does not recognise must never crash render.
+const clockIn=tz=>{ try{ return new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:tz||undefined}); }
+  catch{ return new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}); } };
+// Convert a datetime-local wall time in the PROFILE time zone (what the label
+// promises) to the UTC instant. new Date(value) would use the DEVICE zone,
+// shifting the date whenever the two differ (travel, second phone).
+function tzWallToUtc(value,tz){ const m=String(value||'').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if(!m) return null;
+  const wall=Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5]);
+  if(!tz) return new Date(wall).toISOString();
+  try{ let guess=wall;
+    for(let i=0;i<3;i++){ const parts=new Intl.DateTimeFormat('en-US',{timeZone:tz,hourCycle:'h23',
+        year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+        .formatToParts(new Date(guess));
+      const o={}; parts.forEach(x=>o[x.type]=x.value);
+      const seen=Date.UTC(+o.year,+o.month-1,+o.day,+o.hour%24,+o.minute,+o.second);
+      const next=guess+(wall-seen); if(next===guess) break; guess=next; }
+    return new Date(guess).toISOString(); }
+  catch{ return new Date(value).toISOString(); } }
+// An async handler finishing after the user moved tabs must not re-render
+// (and wipe a half-typed form on) the tab they are now looking at.
+const renderIfTab=tab=>{ if(TAB===tab) render(); };
+// Invite codes are 8 chars; cap anything arriving in the URL so a crafted
+// link cannot paint a giant code across the auth/connect screens.
+const inviteParam=()=>(new URLSearchParams(location.search).get('invite')||'').slice(0,16);
+const stripInviteParam=()=>{ try{ const u=new URL(location.href);
+  if(u.searchParams.has('invite')){ u.searchParams.delete('invite');
+    history.replaceState(history.state,'',u.pathname+u.search); } }catch{} };
 // Native shells (Android WebView / iOS WKWebView) have no web PushManager:
 // notifications there arrive with the launch push setup, so the button says
 // so honestly instead of pretending. Web keeps the real opt-in.
@@ -73,20 +110,26 @@ const LOC={}; // pfx -> {country,state,city,results:{}}
 const pickerHtml=(pfx,u={})=>`<div id="${pfx}-cityrow">
   <label for="${pfx}-country">Your country</label>
   <input id="${pfx}-country" autocomplete="country-name" autocapitalize="words" spellcheck="false" placeholder="Start typing — e.g. Nigeria, Canada, Ghana"
+    role="combobox" aria-expanded="false" aria-controls="${pfx}-country-results" aria-autocomplete="list"
     value="${esc(!u.customLocation&&u.country?u.country:'')}"
-    oninput="geoEdit('${pfx}','country',this.value)" onfocus="geoType('${pfx}','country',this.value)">
-  <div id="${pfx}-country-results" class="geo-results"></div>
+    oninput="geoEdit('${pfx}','country',this.value)" onfocus="geoType('${pfx}','country',this.value)"
+    onkeydown="geoKeys(event,'${pfx}','country')">
+  <div id="${pfx}-country-results" class="geo-results" role="listbox" aria-label="Countries"></div>
   <label for="${pfx}-state">Your state / region</label>
   <input id="${pfx}-state" autocomplete="address-level1" autocapitalize="words" spellcheck="false" placeholder="Pick your country first"
+    role="combobox" aria-expanded="false" aria-controls="${pfx}-state-results" aria-autocomplete="list"
     value="${esc(!u.customLocation?(u.state||u.region||''):'')}" disabled
-    oninput="geoEdit('${pfx}','state',this.value)" onfocus="geoType('${pfx}','state',this.value)">
-  <div id="${pfx}-state-results" class="geo-results"></div>
+    oninput="geoEdit('${pfx}','state',this.value)" onfocus="geoType('${pfx}','state',this.value)"
+    onkeydown="geoKeys(event,'${pfx}','state')">
+  <div id="${pfx}-state-results" class="geo-results" role="listbox" aria-label="States and regions"></div>
   <label for="${pfx}-city">Your city / town</label>
   <input id="${pfx}-city" autocomplete="address-level2" autocapitalize="words" spellcheck="false" placeholder="Then your city — e.g. Ibadan, Toronto"
+    role="combobox" aria-expanded="false" aria-controls="${pfx}-city-results" aria-autocomplete="list"
     value="${esc(!u.customLocation&&u.city?u.city:'')}" disabled
-    oninput="geoEdit('${pfx}','city',this.value)" onfocus="geoType('${pfx}','city',this.value)">
-  <div id="${pfx}-city-results" class="geo-results"></div>
-  <p class="muted" id="${pfx}-geo-note">Country first, then state, then city — so we can show your two clocks and the real distance between you.</p></div>`;
+    oninput="geoEdit('${pfx}','city',this.value)" onfocus="geoType('${pfx}','city',this.value)"
+    onkeydown="geoKeys(event,'${pfx}','city')">
+  <div id="${pfx}-city-results" class="geo-results" role="listbox" aria-label="Cities and towns"></div>
+  <p class="muted" id="${pfx}-geo-note" role="status" aria-live="polite">Country first, then state, then city — so we can show your two clocks and the real distance between you.</p></div>`;
 function initPicker(pfx,u={}){ LOC[pfx]={country:null,state:null,city:null,results:{},seq:{},
   initial:{country:!u.customLocation?(u.country||''):'',state:!u.customLocation?(u.state||u.region||''):'',
     city:!u.customLocation?(u.city||''):''}};
@@ -94,15 +137,18 @@ function initPicker(pfx,u={}){ LOC[pfx]={country:null,state:null,city:null,resul
     LOC[pfx].state=u.state?{name:u.state}:null;
     if(u.city) LOC[pfx].city={id:u.geoId||undefined,city:u.city,state:u.state,countryCode:u.countryCode};
     const st=$('#'+pfx+'-state'),ct=$('#'+pfx+'-city');
-    if(st)st.disabled=false; if(ct)ct.disabled=false; } }
+    if(st){ st.disabled=false; st.placeholder='Start typing — e.g. Oyo, Ontario'; }
+    if(ct){ ct.disabled=false; ct.placeholder='Start typing your city / town'; } } }
 const geoTimers={};
 window.geoType=(pfx,kind,q)=>{ clearTimeout(geoTimers[pfx+kind]);
   geoTimers[pfx+kind]=setTimeout(()=>geoSearch(pfx,kind,q.trim()),kind==='city'?220:60); };
 // Editing a field invalidates that selection and everything below it, so a
 // stale picked city can never be saved under a newly typed country.
 window.geoEdit=(pfx,kind,q)=>{ const L=LOC[pfx]||(LOC[pfx]={country:null,state:null,city:null,results:{},seq:{}});
-  const clear=(id,disable)=>{ const el=$('#'+pfx+'-'+id); if(el){ el.value=''; if(disable)el.disabled=true; }
-    const box=$('#'+pfx+'-'+id+'-results'); if(box)box.innerHTML=''; };
+  const clear=(id,disable)=>{ const el=$('#'+pfx+'-'+id); if(el){ el.value=''; if(disable)el.disabled=true;
+      el.setAttribute('aria-expanded','false'); }
+    const box=$('#'+pfx+'-'+id+'-results'); if(box)box.innerHTML='';
+    L.seq=L.seq||{}; L.seq[id]=(L.seq[id]||0)+1; }; // in-flight results die too
   if(kind==='country'&&L.country&&q.trim().toLowerCase()!==L.country.name.toLowerCase()){
     L.country=null; L.state=null; L.city=null; clear('state',true); clear('city',true); }
   else if(kind==='state'&&q.trim()!=='Any state / region'&&(!L.state||q.trim().toLowerCase()!==L.state.name.toLowerCase())){
@@ -112,7 +158,11 @@ window.geoEdit=(pfx,kind,q)=>{ const L=LOC[pfx]||(LOC[pfx]={country:null,state:n
 async function geoSearch(pfx,kind,q){ const L=LOC[pfx]||(LOC[pfx]={country:null,state:null,city:null,results:{},seq:{}});
   const box=$('#'+pfx+'-'+kind+'-results'); if(!box) return;
   L.seq=L.seq||{}; const seq=(L.seq[kind]=(L.seq[kind]||0)+1);
-  const stale=()=>seq!==L.seq[kind]||!document.body.contains(box);
+  const ctxCountry=L.country?L.country.code:null;
+  const ctxState=L.state&&L.state.code?L.state.code:null;
+  const stale=()=>seq!==L.seq[kind]||!document.body.contains(box)
+    ||(kind!=='country'&&(L.country?L.country.code:null)!==ctxCountry)
+    ||(kind==='city'&&(L.state&&L.state.code?L.state.code:null)!==ctxState);
   try{ let items=[],label,limit=40,rawCount=0;
     if(kind==='country'){ const d=await api('/api/geo/countries?limit=40&q='+encodeURIComponent(q));
       if(stale())return; items=d.countries; rawCount=items.length;
@@ -132,13 +182,36 @@ async function geoSearch(pfx,kind,q){ const L=LOC[pfx]||(LOC[pfx]={country:null,
       label=c=>`${esc(c.city)}${c.state?' <span class="muted">'+esc(c.state)+'</span>':''} <span class="muted">· ${esc(c.tz)}</span>`; }
     L.results[kind]=items;
     box.innerHTML=(items.length?items.map((it,i)=>
-      `<button type="button" class="geo-opt" onclick="geoPick('${pfx}','${kind}',${i})">${label(it)}</button>`).join('')
+      `<button type="button" class="geo-opt" role="option" aria-selected="false" tabindex="-1" onkeydown="geoKeys(event,'${pfx}','${kind}')" onclick="geoPick('${pfx}','${kind}',${i})">${label(it)}</button>`).join('')
       +(rawCount>=limit?`<p class="muted">Showing the first ${limit} — keep typing to narrow it down.</p>`:'')
       :`<p class="muted">Nothing listed matches — check the spelling, or type your location manually below.</p>`);
+    const input=$('#'+pfx+'-'+kind);
+    if(input) input.setAttribute('aria-expanded',String(items.length>0));
   }catch(e){ if(!stale()) box.innerHTML=`<p class="muted">${esc(e.message)}</p>`; } }
+// Combobox keys: Down into the list, Up/Down/Home/End within it, Escape
+// closes, Enter picks the first match instead of submitting the whole form.
+// Options are tabindex=-1 so Tab never walks 40-80 results.
+window.geoKeys=(e,pfx,kind)=>{ const box=$('#'+pfx+'-'+kind+'-results'); if(!box)return;
+  const opts=[...box.querySelectorAll('.geo-opt')];
+  const input=$('#'+pfx+'-'+kind);
+  const close=()=>{ box.innerHTML=''; if(input){ input.setAttribute('aria-expanded','false');
+    input.focus({preventScroll:true}); } };
+  if(e.key==='Escape'&&opts.length){ e.preventDefault(); close(); return; }
+  if(e.key==='Enter'&&document.activeElement===input&&opts.length){
+    e.preventDefault(); opts[0].click(); return; }
+  if(!opts.length) return;
+  const idx=opts.indexOf(document.activeElement);
+  if(e.key==='ArrowDown'){ e.preventDefault();
+    (idx<0?opts[0]:opts[Math.min(opts.length-1,idx+1)]).focus({preventScroll:true}); }
+  else if(e.key==='ArrowUp'){ e.preventDefault();
+    if(idx<=0){ if(input)input.focus({preventScroll:true}); } else opts[idx-1].focus({preventScroll:true}); }
+  else if(e.key==='Home'&&idx>=0){ e.preventDefault(); opts[0].focus({preventScroll:true}); }
+  else if(e.key==='End'&&idx>=0){ e.preventDefault(); opts[opts.length-1].focus({preventScroll:true}); } };
+
 window.geoPick=(pfx,kind,i)=>{ const L=LOC[pfx],it=L.results[kind][i]; if(!it)return;
   const focusNext=id=>{ const el=$('#'+pfx+'-'+id); if(el&&!el.disabled) el.focus({preventScroll:true}); };
   $('#'+pfx+'-'+kind+'-results').innerHTML='';
+  $('#'+pfx+'-'+kind)?.setAttribute('aria-expanded','false');
   if(kind==='country'){ L.country=it; L.state=null; L.city=null;
     $('#'+pfx+'-country').value=it.name;
     const st=$('#'+pfx+'-state'),ct=$('#'+pfx+'-city');
@@ -164,8 +237,10 @@ const manualLocHtml=(pfx,u={})=>`<div id="${pfx}-manual" style="display:none">
   <p class="muted">Manual places get both clocks and local dates. Kilometres are shown only when both places are known — we never invent distance.</p></div>`;
 // Returns the location payload, or null when the picker is incomplete.
 const readLoc=pfx=>{ const manual=$('#'+pfx+'-manual')?.style.display!=='none';
-  if(manual) return {manualLocation:true,city:$('#'+pfx+'-mcity').value,region:$('#'+pfx+'-mregion').value,
-    country:$('#'+pfx+'-mcountry').value,tz:$('#'+pfx+'-mtz').value,currency:$('#'+pfx+'-mcurr').value};
+  if(manual){ const city=$('#'+pfx+'-mcity').value.trim(),country=$('#'+pfx+'-mcountry').value.trim();
+    if(!city||!country) return null; // incomplete manual place: caller explains
+    return {manualLocation:true,city,region:$('#'+pfx+'-mregion').value.trim(),
+      country,tz:$('#'+pfx+'-mtz').value,currency:$('#'+pfx+'-mcurr').value}; }
   const L=LOC[pfx];
   if(!L||!L.country||!L.city) return null;
   return {geoId:L.city.id||undefined,countryCode:L.country.code,state:L.city.state||L.state?.name||undefined,city:L.city.city}; };
@@ -173,9 +248,12 @@ window.toggleManual=pfx=>{ const el=$('#'+pfx+'-manual'); const show=el.style.di
   el.style.display=show?'':'none'; const sel=$('#'+pfx+'-cityrow'); if(sel) sel.style.display=show?'none':'';
   const btn=$('#'+pfx+'-manual-toggle');
   if(btn){ btn.setAttribute('aria-expanded',String(show));
-    btn.textContent=show?'Use the country / state / city picker instead':'Type your location manually'; } };
+    btn.textContent=show?'Use the country / state / city picker instead':'Type your location manually'; }
+  const first=$(show?'#'+pfx+'-mcity':'#'+pfx+'-country');
+  if(first&&document.activeElement===btn) first.focus({preventScroll:true}); };
 
-async function boot(){ $('#app').innerHTML='<div class="card" role="status"><h1>Ayanfe</h1><p>Loading Ayanfe…</p></div>';
+async function boot(){ const main=$('#app'); if(main) main.tabIndex=-1;
+  $('#app').innerHTML='<div class="card" role="status"><h1>Ayanfe</h1><p>Loading Ayanfe…</p></div>';
   if('serviceWorker' in navigator&&location.protocol!=='file:'){
     const hadController=!!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('/sw.js').then(reg=>{
@@ -187,11 +265,17 @@ async function boot(){ $('#app').innerHTML='<div class="card" role="status"><h1>
     if(el&&el.textContent.startsWith('Loading')) el.textContent='Still opening — the server may be waking up. One moment, my love…'; },4000);
   try{ [META,ME]=await Promise.all([api('/api/meta'),api('/api/me')]); }
   finally{ clearTimeout(waking); }
+  const tabParam=new URLSearchParams(location.search).get('tab');
+  if(ME&&ME.user&&tabParam&&TAB_LABELS[tabParam]) TAB=tabParam;
   try{ history.replaceState({tab:TAB},'',location.pathname+location.search); }catch{}
   render();
   try{ window.AyanfeNative&&window.AyanfeNative.onReady&&window.AyanfeNative.onReady(); }catch{} }
 const TAB_LABELS={today:'Today',goals:'Goals',dates:'Dates',letters:'Letters',ludo:'Ludo',care:'Care',us:'Us'};
 function render(){ clearInterval(pollTimer); nextGen();
+  const skip=document.querySelector('.skip');
+  if(skip){ const loggedIn=!!(ME&&ME.user);
+    skip.setAttribute('href',loggedIn?'#nav':'#app');
+    skip.textContent=loggedIn?'Skip to menu':'Skip to sign in'; }
   document.title=(ME&&ME.user?TAB_LABELS[TAB]+' · ':'')+'Ayanfe — for the one you chose';
   if(!ME.user) return authView();
   const tabs=[['today','☀','Today'],['goals','◎','Goals'],['dates','♥','Dates'],['letters','💌','Letters'],['ludo','🎲','Ludo'],['care','🌙','Care'],['us','À','Us']];
@@ -209,54 +293,61 @@ window.addEventListener('popstate',e=>{ const t=e.state&&e.state.tab;
 // Offline -> online: recover an error screen by itself, no tap needed.
 window.addEventListener('offline',()=>toast('You are offline, my love. Ayanfe will reconnect when you are back.'));
 window.addEventListener('online',()=>{ toast('Back online ♥');
-  if(document.querySelector('#app [role="alert"]')) render(); });
+  if(ME&&META&&document.querySelector('#app [data-load-error]')) render(); });
 const needPartner=()=>{ if(ME.partner) return false;
-  const invite=new URLSearchParams(location.search).get('invite')||'';
-  $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
+  const invite=inviteParam();
+  $('#app').innerHTML=`<div class="brand"><div class="seal" aria-hidden="true">À</div><h1>Ayanfe</h1>
   <p class="tag">For the one you chose.</p></div>
   <div class="card"><h2>Connect your one person</h2>
   <p>Create an invite code and send it to your love — or enter theirs.</p>
-  <button type="button" onclick="makeInvite()">Create invite code</button><div id="inviteOut"></div>
+  <button type="button" onclick="makeInvite()">Create invite code</button><div id="inviteOut" role="status" aria-live="polite"></div>
   <form onsubmit="event.preventDefault();acceptInvite()">
   <label for="code">Their invite code</label>
   <input id="code" required maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" value="${esc(invite)}" placeholder="e.g. AB12CD34">
   ${invite?'<p class="muted">Your invite code is filled in — just connect when you are ready ♥</p>':''}
-  <label for="startDate">Relationship start date</label><input id="startDate" type="date" max="${new Date().toISOString().slice(0,10)}" autocomplete="off">
+  <label for="startDate">Relationship start date (optional)</label><input id="startDate" type="date" max="${todayLocal()}" autocomplete="off">
   <button type="submit">Connect us ♥</button></form></div>`; focusHeading(); return true; };
 window.makeInvite=async()=>{ try{ const d=await post('/api/couple/invite');
   const link=location.origin+'/?invite='+encodeURIComponent(d.code);
   window._inviteLink=link; window._inviteCode=d.code;
   $('#inviteOut').innerHTML=`<p class="big">Your code: <b>${esc(d.code)}</b></p>
   <p class="muted url">${esc(link)}</p>
-  <p class="muted">Send it to your love. They register, then the code is filled in for them. One partner only — that's the point.</p>
+  <p class="muted">Send it to your love. They register, then the code is filled in for them. One partner only — that's the point.${d.expiresAt?` This code works until ${esc(fmtDate(d.expiresAt))}.`:''}</p>
   <div class="row"><button type="button" class="small" onclick="copyText(window._inviteLink,'Invite link copied — send it to your love 💌')">Copy invite link</button>
   <button type="button" class="small" onclick="shareInvite()">Share invite</button></div>`; }
   catch(e){ toast(e.message); } };
 window.shareInvite=async()=>{ const text='Join me on Ayanfe — for the one I chose. Invite code: '+(window._inviteCode||'');
   if(navigator.share){ try{ await navigator.share({title:'Ayanfe',text,url:window._inviteLink}); return; }catch(e){ if(e&&e.name==='AbortError')return; } }
   await copyText(window._inviteLink,'Invite link copied — send it to your love 💌'); };
-window.acceptInvite=async()=>{ try{ await post('/api/couple/accept',{code:$('#code').value,start_date:$('#startDate').value||null});
-  ME=await api('/api/me'); toast('Connected. Welcome home, you two. ♥'); render(); }catch(e){ toast(e.message); } };
+window.acceptInvite=async()=>{ try{ let code=$('#code').value.trim();
+  const pasted=code.match(/[?&]invite=([^&\s]+)/); // a pasted link works too
+  if(pasted){ try{ code=decodeURIComponent(pasted[1]); }catch{ code=pasted[1]; } }
+  await post('/api/couple/accept',{code,start_date:$('#startDate').value||null});
+  ME=await api('/api/me'); stripInviteParam();
+  toast('Connected. Welcome home, you two. ♥'); render(); }catch(e){ toast(e.message); } };
 
 function authView(){ $('#nav').hidden=true;
   const params=new URLSearchParams(location.search);
-  const invite=params.get('invite')||'';
-  if(params.get('reset')){ $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
+  const invite=inviteParam();
+  if(params.get('reset')){ $('#app').innerHTML=`<div class="brand"><div class="seal" aria-hidden="true">À</div><h1>Ayanfe</h1>
   <p class="tag">For the one you chose.</p></div>
   <div class="card"><h2>Choose a new password</h2>
   <form onsubmit="event.preventDefault();doReset()">
   <label for="newPassword">New password</label>
   <input id="newPassword" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="8+ characters">
+  <button type="button" class="small ghost-dark" aria-pressed="false" onclick="togglePassword('newPassword',this)">Show password</button>
   <button type="submit">Set my new password</button></form>
-  <p class="muted">This signs out every device. Then log in with your new password.</p></div>`;
+  <p class="muted">This signs out every device. Then log in with your new password.</p>
+  <p class="muted"><a href="#" onclick="backToLogin(event)">Back to log in</a> — if this link has expired, request a fresh one there.</p></div>`;
     focusHeading(); return; }
-  $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
+  $('#app').innerHTML=`<div class="brand"><div class="seal" aria-hidden="true">À</div><h1>Ayanfe</h1>
   <p class="tag">Àyànfẹ́ — the one I specifically chose to love.</p></div>
   <div class="card"><h2 id="authTitle">Welcome home</h2>
   <form onsubmit="event.preventDefault();doAuth()">
   <div id="nameRow"><label for="name">Your name</label><input id="name" required maxlength="80" autocomplete="name" autocapitalize="words" placeholder="Tunde"></div>
   <label for="email">Email</label><input id="email" type="email" required maxlength="254" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@example.com">
   <label for="password">Password</label><input id="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="8+ characters">
+  <button type="button" class="small ghost-dark" aria-pressed="false" onclick="togglePassword('password',this)">Show password</button>
   <div id="cityRow">${pickerHtml('reg')}
   <p class="muted">Not listed? <button type="button" class="linklike" id="reg-manual-toggle" aria-expanded="false" aria-controls="reg-manual" onclick="toggleManual('reg')">Type your location manually</button> — any city, country, time zone and currency.</p>
   ${manualLocHtml('reg')}</div>
@@ -270,6 +361,12 @@ function authView(){ $('#nav').hidden=true;
   ${invite?`<p class="pill">Invite code ${esc(invite)} ready — connect after signing up</p>`:''}
   <p class="muted">18+ only. Private by design: exactly two people, no strangers, no ads.</p></div>`;
   window._mode='register'; initPicker('reg'); focusHeading(); }
+window.togglePassword=(id,btn)=>{ const el=document.getElementById(id); if(!el)return;
+  const show=el.type==='password'; el.type=show?'text':'password';
+  btn.setAttribute('aria-pressed',String(show));
+  btn.textContent=show?'Hide password':'Show password'; el.focus({preventScroll:true}); };
+window.backToLogin=e=>{ e.preventDefault();
+  try{ history.replaceState(null,'','/'); }catch{} render(); };
 window.toggleAuth=e=>{ e.preventDefault(); window._mode=window._mode==='register'?'login':'register';
   const reg=window._mode==='register';
   $('#nameRow').style.display=reg?'':'none'; $('#cityRow').style.display=reg?'':'none';
@@ -277,6 +374,7 @@ window.toggleAuth=e=>{ e.preventDefault(); window._mode=window._mode==='register
   $('#name').required=reg; $('#ageConfirmed').required=reg;
   $('#password').autocomplete=reg?'new-password':'current-password';
   $('#authBtn').textContent=reg?'Create our home':'Log in';
+  const title=$('#authTitle'); if(title) title.textContent=reg?'Welcome home':'Welcome back';
   $('#toggle').textContent=reg?'Already have an account? Log in':'New here? Create an account'; };
 window.forgotPassword=async e=>{ e.preventDefault();
   const email=$('#email').value.trim();
@@ -290,21 +388,23 @@ window.doReset=async()=>{ try{
   }catch(e){ toast(e.message); } };
 window.doAuth=async()=>{ try{
   if(window._mode==='register'){ const loc=readLoc('reg');
-    if(!loc) throw new Error('Pick your country, then state, then city — or type your location manually.');
+    if(!loc) throw new Error($('#reg-manual')?.style.display!=='none'
+      ?'Type your city and country — or use the country / state / city picker.'
+      :'Pick your country, then state, then city — or type your location manually.');
     if(!$('#ageConfirmed').checked) throw new Error('Ayanfe is 18+ — please confirm your age.');
-    await post('/api/register',{name:$('#name').value,email:$('#email').value,password:$('#password').value,ageConfirmed:true,...loc}); }
-  else await post('/api/login',{email:$('#email').value,password:$('#password').value});
+    if(!$('#name').value.trim()) throw new Error('Tell us your name, my love.');
+    await post('/api/register',{name:$('#name').value.trim(),email:$('#email').value.trim(),password:$('#password').value,ageConfirmed:true,...loc}); }
+  else await post('/api/login',{email:$('#email').value.trim(),password:$('#password').value});
   ME=await api('/api/me');
-  const invite=new URLSearchParams(location.search).get('invite');
-  if(invite&&!ME.partner){ TAB='today'; }
+  if(inviteParam()&&!ME.partner){ TAB='today'; } else stripInviteParam();
   render(); }catch(e){ toast(e.message); } };
 
 const header=()=>`<div class="row" style="align-items:baseline"><h1 style="flex:2">Àyanfe</h1>
 <span class="pill">${ME.daysTogether!=null?ME.daysTogether+' days together ♥':'us ♥'}</span></div>
 <p class="muted">${esc(ME.user.special_name||ME.user.name)} &amp; ${esc(ME.partner?.special_name||ME.partner?.name||'—')}
-${ME.distanceKm!=null?` · ${ME.distanceKm.toLocaleString()} km apart. Still us.`:(ME.partner?' · two clocks, one home ♥':'')}
-<br>${esc(ME.user.city||'')}${ME.user.state||ME.user.region?', '+esc(ME.user.state||ME.user.region):''}${ME.user.country?', '+esc(ME.user.country):''} (<span data-clock-tz="${esc(ME.user.tz||'')}">${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.user.tz})}</span>)
-${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.state||ME.partner.region?', '+esc(ME.partner.state||ME.partner.region):''}${ME.partner.country?', '+esc(ME.partner.country):''} (<span data-clock-tz="${esc(ME.partner.tz||'')}">${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.partner.tz})}</span>)`:''}</p>`;
+${ME.distanceKm!=null&&isFinite(Number(ME.distanceKm))?` · ${Number(ME.distanceKm).toLocaleString()} km apart. Still us.`:(ME.partner?' · two clocks, one home ♥':'')}
+<br>${esc(ME.user.city||'')}${ME.user.state||ME.user.region?', '+esc(ME.user.state||ME.user.region):''}${ME.user.country?', '+esc(ME.user.country):''} (<span data-clock-tz="${esc(ME.user.tz||'')}">${clockIn(ME.user.tz)}</span>)
+${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.state||ME.partner.region?', '+esc(ME.partner.state||ME.partner.region):''}${ME.partner.country?', '+esc(ME.partner.country):''} (<span data-clock-tz="${esc(ME.partner.tz||'')}">${clockIn(ME.partner.tz)}</span>)`:''}</p>`;
 setInterval(()=>{ document.querySelectorAll('[data-clock-tz]').forEach(el=>{
   try{ el.textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',
     timeZone:el.dataset.clockTz||undefined}); }catch{} }); },30000);
@@ -317,7 +417,8 @@ async function todayView(){ if(needPartner())return; const gen=GEN;
       :'🌱 A gentle start today — no pressure, just us';
     $('#app').innerHTML=header()+`<div class="card"><span class="pill">Question of the day · ${rhythm}</span>
     <p class="big">${esc(d.question)}</p>
-    ${d.myAnswer?`<h3>You said</h3><p>${esc(d.myAnswer)}</p>`:
+    ${d.myAnswer?`<h3>You said</h3><p>${esc(d.myAnswer)}</p>
+      <div id="editAnswerBox"><button type="button" class="small" onclick="editAnswer()">Edit my answer</button></div>`:
       `<form onsubmit="event.preventDefault();answerToday()">
        <label for="ans">Your answer</label><p class="muted" id="ansHint">Sealed until you both answer — then you reveal together.</p>
        <textarea id="ans" rows="4" required maxlength="2000" aria-describedby="ansHint" placeholder="Answer honestly — ${esc(partnerName())} sees it only after you both answer."></textarea>
@@ -328,9 +429,18 @@ async function todayView(){ if(needPartner())return; const gen=GEN;
     <div class="card"><h2>Tonight?</h2><p>One game of Ludo settles who makes tea.</p>
     <button type="button" class="small" onclick="go('ludo')">Play Ludo 🎲</button>
     <button type="button" class="small" onclick="go('letters')">Send a letter 💌</button></div>`;
+    window._myAnswer=d.myAnswer||'';
     focusHeading(true);
   }catch(e){ if(isGen(gen)) $('#app').innerHTML=errorHtml(e.message); } }
-window.answerToday=async()=>{ try{ await post('/api/today/answer',{answer:$('#ans').value}); render(); }catch(e){ toast(e.message); } };
+window.editAnswer=()=>{ const box=$('#editAnswerBox'); if(!box)return;
+  box.innerHTML=`<form onsubmit="event.preventDefault();answerToday()">
+    <label for="ans">Your answer</label>
+    <textarea id="ans" rows="4" required maxlength="2000">${esc(window._myAnswer||'')}</textarea>
+    <button type="submit">Save my answer</button></form>`;
+  $('#ans')?.focus({preventScroll:true}); };
+window.answerToday=async()=>{ const tab=TAB; try{
+  if(!$('#ans').value.trim()) throw new Error('Write a little something first, my love.');
+  await post('/api/today/answer',{answer:$('#ans').value}); renderIfTab(tab); }catch(e){ toast(e.message); } };
 
 async function goalsView(){ if(needPartner())return; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading our goals…');
@@ -351,11 +461,11 @@ async function goalsView(){ if(needPartner())return; const gen=GEN;
     <div class="goal-sides">${side('You',mine)}${side(partnerName(),theirs)}</div>
     ${g.done?'':`<form onsubmit="event.preventDefault();checkin(${g.id})">
     <div class="row"><div><label for="prog-${g.id}">My progress %</label>
-    <input id="prog-${g.id}" type="number" required min="0" max="100" inputmode="numeric" placeholder="0–100"></div>
-    <div><label for="note-${g.id}">Note</label><input id="note-${g.id}" maxlength="500" placeholder="Note"></div></div>
-    <button type="submit" class="small">Check in</button>
-    <button type="button" class="small" onclick="doneGoal(${g.id})">Mark done 🎉</button>
-    <button type="button" class="small" onclick="contribute('goal',${g.id})">Put money toward this goal ♥</button></form>`}</div>`; }).join('')||'<p>No goals yet. Start with a template below.</p>'}
+    <input id="prog-${g.id}" type="number" required min="0" max="100" step="1" inputmode="numeric" placeholder="0–100" value="${mine?Math.max(0,Math.min(100,Number(mine.progress)||0)):''}"></div>
+    <div><label for="note-${g.id}">Note</label><input id="note-${g.id}" maxlength="500" placeholder="Note" value="${mine?esc(mine.note||''):''}"></div></div>
+    <button type="submit" class="small" aria-label="Check in on ${esc(g.title)}">Check in</button>
+    <button type="button" class="small" aria-label="Mark ${esc(g.title)} done" onclick="doneGoal(${g.id})">Mark done 🎉</button>
+    <button type="button" class="small" aria-label="Put money toward ${esc(g.title)}" onclick="contribute('goal',${g.id})">Put money toward this goal ♥</button></form>`}</div>`; }).join('')||'<p>No goals yet. Start with a template below.</p>'}
   </div>
   <div class="card"><h2>New goal</h2>
   <form onsubmit="event.preventDefault();addGoal()">
@@ -374,11 +484,19 @@ async function goalsView(){ if(needPartner())return; const gen=GEN;
   ${d.reviews.map(r=>`<p class="muted">${r.user_id===ME.user.id?'You':esc(partnerName())} · grateful: ${esc(r.grateful||'—')} · hard: ${esc(r.hard||'—')} · hopeful: ${esc(r.hopeful||'—')}</p>`).join('')}
   </div>`; focusHeading(true); }
 window.useTpl=()=>{ const t=META.goalTemplates[$('#tpl').value]; if(t){ $('#gtitle').value=t.title; $('#gcat').value=t.category; } };
-window.addGoal=async()=>{ try{ await post('/api/goals',{category:$('#gcat').value,title:$('#gtitle').value,target:$('#gtarget').value}); render(); }catch(e){ toast(e.message); } };
-window.checkin=async id=>{ try{ await post(`/api/goals/${id}/checkin`,{progress:+$(`#prog-${id}`).value,note:$(`#note-${id}`).value}); render(); }catch(e){ toast(e.message); } };
+window.addGoal=async()=>{ const tab=TAB; try{
+  if(!$('#gtitle').value.trim()) throw new Error('Give your goal a title, my love.');
+  await post('/api/goals',{category:$('#gcat').value,title:$('#gtitle').value.trim(),target:$('#gtarget').value.trim()});
+  renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.checkin=async id=>{ const tab=TAB; try{ await post(`/api/goals/${id}/checkin`,{progress:+$(`#prog-${id}`).value,note:$(`#note-${id}`).value}); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.doneGoal=async id=>{ if(!confirm('Mark this goal done? You two did that 🎉'))return;
-  try{ await post(`/api/goals/${id}/done`); toast('Goal done. Celebrate properly 🎉'); render(); }catch(e){ toast(e.message); } };
-window.weeklyReview=async()=>{ try{ await post('/api/weekly-review',{grateful:$('#wr-g').value,hard:$('#wr-h').value,hopeful:$('#wr-ho').value}); render(); }catch(e){ toast(e.message); } };
+  const tab=TAB;
+  try{ await post(`/api/goals/${id}/done`); toast('Goal done. Celebrate properly 🎉'); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.weeklyReview=async()=>{ const tab=TAB; try{
+  if(![$('#wr-g').value,$('#wr-h').value,$('#wr-ho').value].some(v=>v.trim()))
+    throw new Error('Write at least one line for your review, my love.');
+  await post('/api/weekly-review',{grateful:$('#wr-g').value,hard:$('#wr-h').value,hopeful:$('#wr-ho').value});
+  renderIfTab(tab); }catch(e){ toast(e.message); } };
 
 async function datesView(){ if(needPartner())return; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading our dates…');
@@ -394,8 +512,8 @@ async function datesView(){ if(needPartner())return; const gen=GEN;
     <span class="muted">${pn.when_at?`Your time (${esc(ME.user.tz||'local')}): ${esc(tzFmt(pn.when_at,ME.user.tz))}<br>${esc(partnerName())}'s time (${esc(ME.partner.tz||'local')}): ${esc(tzFmt(pn.when_at,ME.partner.tz))}`:''}
     ${pn.when_at?dayLabel(pn.when_at):''}
     ${pn.budget?`· budget ${esc(pn.currency)} ${(Number(pn.budget)||0).toLocaleString()}`:''} ${esc(pn.note||'')}</span>
-    <br><button type="button" class="small" onclick="contribute('date',${pn.id})">Cover this date ♥</button>
-    <button type="button" class="small" onclick="deleteDate(${pn.id})">Remove</button></p>`; }).join('')||'<p>Nothing planned. Fix that below.</p>'}
+    <br><button type="button" class="small" aria-label="Cover ${esc(pn.title)}" onclick="contribute('date',${pn.id})">Cover this date ♥</button>
+    <button type="button" class="small" aria-label="Remove ${esc(pn.title)}" onclick="deleteDate(${pn.id})">Remove</button></p>`; }).join('')||'<p>Nothing planned. Fix that below.</p>'}
   </div>
   <div class="card"><h2>Plan a date</h2>
   <form onsubmit="event.preventDefault();addDate()">
@@ -407,23 +525,32 @@ async function datesView(){ if(needPartner())return; const gen=GEN;
   <div><label for="dcurr">Currency</label><select id="dcurr">${curOptions(ME.user.currency||'NGN')}</select></div></div>
   <label for="dnote">Note</label><input id="dnote" maxlength="500" autocapitalize="sentences">
   <button type="submit">Plan it ♥</button></form></div>`; focusHeading(true); }
-window.shakeJar=async()=>{ const btn=$('#jarBtn'); if(btn)btn.disabled=true;
+window.shakeJar=async()=>{ const btn=$('#jarBtn'); const hadFocus=document.activeElement===btn;
+  if(btn)btn.disabled=true;
   const y=window.scrollY;
   try{ const d=await api('/api/dates'); const el=$('#jarIdea'); if(el)el.textContent=d.jar; }
   catch(e){ toast(e.message); }
-  finally{ if(btn)btn.disabled=false; window.scrollTo(0,y); } };
+  finally{ if(btn){ btn.disabled=false;
+      if(hadFocus&&document.body.contains(btn)) btn.focus({preventScroll:true}); }
+    window.scrollTo(0,y); } };
 // Titles are never interpolated into inline handlers (stored-XSS via a title
 // containing a quote); the prompt looks the title up from the last fetch.
 window._titles={};
 window.contribute=async(kind,id)=>{ const title=window._titles[kind+':'+id]||(kind==='goal'?'this goal':'this date');
   const amt=prompt(`How much (${ME.user.currency||'NGN'}) are you covering for “${title}”?\nThis records your pledge here — you send the money to ${partnerName()} directly. Ayanfe holds no money and charges nothing.`);
-  if(!amt) return; try{ const d=await post('/api/contributions',{kind,ref_id:id,amount:+amt,currency:ME.user.currency||'NGN'});
+  if(!amt) return;
+  const amount=Number(String(amt).replace(/[\s,]/g,''));
+  if(!isFinite(amount)||amount<=0) return toast('Type an amount like 5000 — just the number, my love.');
+  try{ const d=await post('/api/contributions',{kind,ref_id:id,amount,currency:ME.user.currency||'NGN'});
   toast(d.note); }catch(e){ toast(e.message); } };
 window.deleteDate=async id=>{ if(!confirm('Remove this planned date?'))return;
-  try{ await api(`/api/dates/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
-window.addDate=async()=>{ try{ await post('/api/dates',{title:$('#dtitle').value,place:$('#dplace').value,
-  when_at:$('#dwhen').value?new Date($('#dwhen').value).toISOString():null,budget:$('#dbudget').value,
-  currency:$('#dcurr').value,note:$('#dnote').value}); render(); }catch(e){ toast(e.message); } };
+  const tab=TAB;
+  try{ await api(`/api/dates/${id}`,{method:'DELETE',body:{}}); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.addDate=async()=>{ const tab=TAB; try{
+  if(!$('#dtitle').value.trim()) throw new Error('Give your date a title, my love.');
+  await post('/api/dates',{title:$('#dtitle').value.trim(),place:$('#dplace').value.trim(),
+  when_at:$('#dwhen').value?tzWallToUtc($('#dwhen').value,ME.user.tz):null,budget:$('#dbudget').value,
+  currency:$('#dcurr').value,note:$('#dnote').value.trim()}); renderIfTab(tab); }catch(e){ toast(e.message); } };
 
 async function lettersView(){ if(!ME.user)return; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading our letters…');
@@ -432,7 +559,7 @@ async function lettersView(){ if(!ME.user)return; const gen=GEN;
   $('#app').innerHTML=header()+`<div class="card"><h2>Send a letter 💌</h2>
   <p class="muted">They open it in any browser — no account needed. Their answers come back here.</p>
   <form onsubmit="event.preventDefault();makeLetter()">
-  <label for="ltpl">Template</label><select id="ltpl">${Object.entries(META.letterTemplates).map(([k,t])=>`<option value="${k}">${esc(t.title)}</option>`).join('')}</select>
+  <label for="ltpl">Template</label><select id="ltpl">${Object.entries(META.letterTemplates).map(([k,t])=>`<option value="${esc(k)}">${esc(t.title)}</option>`).join('')}</select>
   <label for="lbody">Your words (optional)</label><textarea id="lbody" rows="4" maxlength="5000" autocapitalize="sentences" placeholder="Write it like you mean it…"></textarea>
   <label for="lqs">Your own questions (optional, one per line — replaces template questions)</label>
   <textarea id="lqs" rows="3" maxlength="1800" autocapitalize="sentences" placeholder="Puzzle-lite: What colour was the sky the day we met?"></textarea>
@@ -441,20 +568,29 @@ async function lettersView(){ if(!ME.user)return; const gen=GEN;
   ${d.letters.map(l=>`<div style="border-top:1px solid #e3cdb4;padding:12px 0"><b>${esc(l.title)}</b>
     <div class="muted">Share: <a class="url" href="${esc(String(l.link||'').startsWith('/l/')?l.link:'#')}" target="_blank" rel="noopener noreferrer">${location.origin}${esc(l.link)}</a>
     <button type="button" class="small" data-link="${esc(l.link)}" onclick="copyText(location.origin+this.dataset.link,'Link copied — send it to your love 💌')">Copy link</button></div>
-    <div>${l.closed_at?'<span class="muted">Closed — no new answers.</span>':`<button type="button" class="small" onclick="closeLetter(${l.id})">Close letter</button>`}
-    <button type="button" class="small" onclick="deleteLetter(${l.id})">Delete letter</button></div>
-    ${l.answers.map(a=>`<p><b>${esc(a.from_name||'Your love')} replied:</b> <button type="button" class="small" onclick="reportContent('letter_answer:${l.id}:${a.id}')">Report</button><br>
+    <div>${l.closed_at?`<span class="muted">Closed — no new answers.</span> <button type="button" class="small" aria-label="Reopen letter ${esc(l.title)}" onclick="reopenLetter(${l.id})">Reopen letter</button>`:`<button type="button" class="small" aria-label="Close letter ${esc(l.title)}" onclick="closeLetter(${l.id})">Close letter</button>`}
+    <button type="button" class="small" aria-label="Delete letter ${esc(l.title)}" onclick="deleteLetter(${l.id})">Delete letter</button></div>
+    ${l.answers.map(a=>`<p><b>${esc(a.from_name||'Your love')} replied:</b> <button type="button" class="small" aria-label="Report answer from ${esc(a.from_name||'your love')}" onclick="reportContent('letter_answer:${l.id}:${a.id}')">Report</button> <button type="button" class="small" aria-label="Delete answer from ${esc(a.from_name||'your love')}" onclick="deleteLetterAnswer(${l.id},${a.id})">Delete answer</button><br>
       ${a.answers.map(x=>`<span class="muted">${esc(x.q)}</span><br>“${esc(x.a)}”`).join('<br>')}</p>`).join('')||'<p class="muted">No answers yet.</p>'}
     </div>`).join('')||'<p>No letters yet.</p>'}</div>`; focusHeading(true); }
 window.closeLetter=async id=>{ if(!confirm('Close this letter? No new answers can be added.'))return;
-  try{ await post(`/api/letters/${id}/close`,{}); render(); }catch(e){ toast(e.message); } };
+  const tab=TAB;
+  try{ await post(`/api/letters/${id}/close`,{}); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.reopenLetter=async id=>{ const tab=TAB;
+  try{ await post(`/api/letters/${id}/reopen`,{}); toast('Letter reopened 💌'); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.deleteLetterAnswer=async(letterId,answerId)=>{ if(!confirm('Delete this answer?'))return;
+  const tab=TAB;
+  try{ await api(`/api/letters/${letterId}/answers/${answerId}`,{method:'DELETE',body:{}}); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.deleteLetter=async id=>{ if(!confirm('Delete this letter and its answers? The link stops working.'))return;
-  try{ await api(`/api/letters/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
-window.reportContent=async ref=>{ const details=prompt('Report this content — what is wrong with it?'); if(!details)return;
-  try{ await post('/api/safety/report',{target:'content',target_ref:ref,reason:'other',details});
+  const tab=TAB;
+  try{ await api(`/api/letters/${id}`,{method:'DELETE',body:{}}); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.reportContent=async ref=>{ const details=prompt('Report this content — what is wrong with it?');
+  if(!details||!details.trim())return;
+  try{ await post('/api/safety/report',{target:'content',target_ref:ref,reason:'other',details:details.trim()});
     toast('Report received. Thank you — we review within 24 hours.'); }catch(e){ toast(e.message); } };
-window.makeLetter=async()=>{ try{ const d=await post('/api/letters',{template:$('#ltpl').value,body:$('#lbody').value,
-  questions:$('#lqs').value.split('\n').filter(Boolean)});
+window.makeLetter=async()=>{ try{ const questions=$('#lqs').value.split('\n').map(q=>q.trim()).filter(Boolean);
+  if(questions.length>6) throw new Error('Six questions at most, my love — trim the list a little.');
+  const d=await post('/api/letters',{template:$('#ltpl').value,body:$('#lbody').value,questions});
   window._lastLetterLink=location.origin+d.link;
   if(TAB!=='letters'){ toast('Letter created 💌 — find it in Letters.'); return; }
   await lettersView(); // refresh the list so the new letter shows below too
@@ -478,20 +614,31 @@ async function ludoView(){ if(needPartner())return; const gen=GEN;
   catch(e){ if(isGen(gen))$('#app').innerHTML=errorHtml(e.message); return; }
   if(!isGen(gen)||TAB!=='ludo')return;
   window._history=h; drawLudo(d.game);
+  window._pollBusy=false; window._pollFails=0;
   pollTimer=setInterval(async()=>{ if(TAB!=='ludo'||!isGen(gen))return clearInterval(pollTimer);
-    if(window._ludoBusy||document.hidden) return;
+    if(window._ludoBusy||window._pollBusy||document.hidden) return;
+    window._pollBusy=true;
     try{ const nd=await api('/api/ludo/current');
+      if(window._pollFails>=3) toast('Back in touch with the board ♥');
+      window._pollFails=0;
       if(TAB!=='ludo'||!isGen(gen))return;
       if(JSON.stringify(nd.game)!==JSON.stringify(window._game)){
         const nh=await api('/api/ludo/history').catch(()=>window._history); window._history=nh;
-        if(TAB==='ludo'&&isGen(gen)) drawLudo(nd.game); } }catch{} },3000); }
+        if(TAB==='ludo'&&isGen(gen)) drawLudo(nd.game); } }
+    catch{ window._pollFails=(window._pollFails||0)+1;
+      if(window._pollFails===3&&TAB==='ludo'&&isGen(gen))
+        toast('The board cannot reach the server just now — it will catch up by itself.'); }
+    finally{ window._pollBusy=false; } },3000); }
 async function ludoAction(fn){ if(window._ludoBusy) return; window._ludoBusy=true;
+  window._ludoHadFocus=!!(document.activeElement
+    &&document.querySelector('#app')?.contains(document.activeElement));
   document.querySelectorAll('#app button').forEach(b=>{ if(!b.disabled){b.disabled=true;b.dataset.wasEnabled='1';} });
   try{ await fn(); } finally{ window._ludoBusy=false;
     document.querySelectorAll('#app button[data-was-enabled]').forEach(b=>{b.disabled=false;delete b.dataset.wasEnabled;}); } }
 const stakePicker=(id,current)=>`<label for="${id}">Romantic stake (winner's prize)</label>
   <select id="${id}"><option value="">Just for love</option>
-  ${META.gameStakes.map(st=>`<option ${st===current?'selected':''}>${esc(st)}</option>`).join('')}</select>`;
+  ${[...new Set([current,...META.gameStakes].filter(Boolean))]
+    .map(st=>`<option ${st===current?'selected':''}>${esc(st)}</option>`).join('')}</select>`;
 function historyHtml(){ const h=window._history; if(!h||!h.played) return '';
   return `<div class="card"><h2>Our game library 🏆</h2>
   <p><span class="pill">${h.played} game${h.played>1?'s':''} finished</span>
@@ -528,10 +675,13 @@ function drawLudo(g){ window._game=g;
     if(freshOpen){ const fg=$('#freshGame'); if(fg) fg.hidden=false;
       const btn=document.querySelector('[aria-controls="freshGame"]');
       if(btn) btn.setAttribute('aria-expanded','true'); }
-    if(focusKey&&document.activeElement===document.body){
-      const el=[...document.querySelectorAll('#app button,#app select,#app input')]
-        .find(x=>keyOf(x)===focusKey);
-      if(el) el.focus({preventScroll:true}); }
+    if(document.activeElement===document.body&&(focusKey||window._ludoHadFocus)){
+      const el=[...document.querySelectorAll('#app button:not(:disabled),#app select,#app input')]
+        .find(x=>focusKey&&keyOf(x)===focusKey)
+        ||document.querySelector('.legal-moves button:not(:disabled)')
+        ||document.querySelector('#ludoStatus');
+      if(el){ if(el.id==='ludoStatus') el.tabIndex=-1; el.focus({preventScroll:true}); } }
+    window._ludoHadFocus=false;
     if(Math.abs(window.scrollY-scrollY)>2) window.scrollTo(0,scrollY); };
   if(!g){ $('#app').innerHTML=header()+`<div class="card"><h2>Ludo, but romantic 🎲💌</h2>
     <p>Two phones, one board, real rules — and lines like “you captured my piece, but you already captured my heart.”</p>
@@ -561,7 +711,7 @@ function drawLudo(g){ window._game=g;
   const cat=window._lineCat||'flirty';
   const winnerName=g.winnerId===ME.user.id?'You':partnerName();
   $('#app').innerHTML=header()+`
-  ${s.winner!==null?`<div class="card gift-reveal hearts"><div class="seal-sm">À</div>
+  ${s.winner!==null?`<div class="card gift-reveal hearts"><div class="seal-sm" aria-hidden="true">À</div>
     <h2>${g.winnerId===ME.user.id?'You win, my champion 🏆💌':esc(partnerName())+' wins 🏆💌'}</h2>
     <p class="big">${g.winnerId===ME.user.id
       ?'You won the board. You already had the heart — now you have both.'
@@ -582,7 +732,7 @@ function drawLudo(g){ window._game=g;
     <button type="button" class="small" onclick="saveGameMemory()">Save this night to Memories 💌</button></div>`:''}
   <div class="card"><h2>Ludo 🎲</h2>
   ${g.stake?`<p><span class="pill">Playing for: ${esc(g.stake)}</span></p>`:''}
-  <p role="status" aria-live="polite">${s.winner!==null?'Game finished — saved to your library below.'
+  <p id="ludoStatus" role="status" aria-live="polite">${s.winner!==null?'Game finished — saved to your library below.'
     :myTurn?(s.dice?`You rolled ${s.dice} — tap a glowing piece, my love.`:'Your turn — roll, fine thing!')
     :esc(partnerName())+"'s turn… (this page updates itself)"}
   <span class="muted">You are ${g.myPlayer===0?'red':'blue'}.</span></p>
@@ -605,7 +755,7 @@ function drawLudo(g){ window._game=g;
     <input id="taunt" maxlength="200" autocomplete="off" autocapitalize="sentences" placeholder="Or write your own line…"></div>
     <button type="submit" class="small" style="flex:0 0 auto">Send</button></form>
   ${(g.messages||[]).slice(-8).map(t=>`<p class="muted">💌 ${esc(t.by)}: “${esc(t.text)}”</p>`).join('')}
-  <div class="log" aria-label="Game log">${s.log.slice(-8).map(line=>{
+  <div class="log" tabindex="0" role="region" aria-label="Game log">${s.log.slice(-8).map(line=>{
     const named=String(line).replace(/^Player (\d)\b/,(m,n)=>{
       const pl=+n-1; return pl===g.myPlayer?'You':partnerName(); });
     return esc(named); }).join('<br>')}</div></div>`+historyHtml();
@@ -628,7 +778,8 @@ window.askRematch=()=>ludoAction(async()=>{ try{ const d=await post('/api/ludo/r
 window.acceptRematch=()=>ludoAction(async()=>{ try{ const d=await post('/api/ludo/rematch/accept');
   toast('Rematch on. Loser goes first — show them mercy, or don\'t. 💌'); drawLudo(d.game); }catch(e){ toast(e.message); } });
 window.declineRematch=()=>ludoAction(async()=>{ try{ const d=await post('/api/ludo/rematch/decline'); toast(d.note); drawLudo(d.game); }catch(e){ toast(e.message); } });
-window.saveGameMemory=async()=>{ const note=prompt('One line to remember this night by (optional):')||'';
+window.saveGameMemory=async()=>{ const note=prompt('One line to remember this night by (optional):');
+  if(note===null) return; // Cancel means cancel — do not save anyway
   try{ await post('/api/ludo/save-memory',{note});
   window._history=await api('/api/ludo/history').catch(()=>window._history);
   toast('Saved to Memories 💌'); drawLudo(window._game); }catch(e){ toast(e.message); } };
@@ -650,9 +801,9 @@ async function careView(){ const gen=GEN;
   ${mine.settings.consent_at?'':`<label class="choice" for="careConsent"><input type="checkbox" id="careConsent">
     I consent to Ayanfe storing my period dates (health data), private by default. I can withdraw and erase everything below at any time.</label>`}
   <form onsubmit="event.preventDefault();logCare()">
-  <label for="careDate">Period started</label><input id="careDate" type="date" required max="${new Date().toISOString().slice(0,10)}">
+  <label for="careDate">Period started</label><input id="careDate" type="date" required max="${todayLocal()}">
   <button type="submit">Log start</button></form>
-  <p>${mine.logs.map(l=>`• ${esc(fmtDate(l.start_date))} <button type="button" class="small" onclick="deleteCareLog(${l.id})">delete</button>`).join('<br>')||'No logs yet.'}</p>
+  <p>${mine.logs.map(l=>`• ${esc(fmtDate(l.start_date))} <button type="button" class="small" aria-label="Delete log for ${esc(fmtDate(l.start_date))}" onclick="deleteCareLog(${l.id})">delete</button>`).join('<br>')||'No logs yet.'}</p>
   ${mine.predictions.length?`<p>Next expected (estimate): <b>${mine.predictions.map(d=>esc(fmtDate(d))).join(' · ')}</b></p>`:''}
   <form onsubmit="event.preventDefault();saveCare()">
   <label class="choice" for="hideCycle"><input type="checkbox" id="hideCycle" ${mine.settings.sharing==='private'?'checked':''}
@@ -663,19 +814,27 @@ async function careView(){ const gen=GEN;
     <option value="private" ${mine.settings.sharing==='private'?'selected':''}>Nothing (private)</option>
     <option value="dates" ${mine.settings.sharing==='dates'?'selected':''}>Next expected date only</option>
     <option value="reminders" ${mine.settings.sharing==='reminders'?'selected':''}>Date + gentle reminders for them</option></select>
-  <div class="row"><div><label for="cycleLen">Cycle length (days)</label><input id="cycleLen" type="number" required min="15" max="60" inputmode="numeric" value="${mine.settings.cycle_len}"></div>
-  <div><label for="periodLen">Period length</label><input id="periodLen" type="number" required min="1" max="14" inputmode="numeric" value="${mine.settings.period_len}"></div></div>
+  <div class="row"><div><label for="cycleLen">Cycle length (days)</label><input id="cycleLen" type="number" required min="15" max="60" step="1" inputmode="numeric" value="${Number(mine.settings.cycle_len)||28}"></div>
+  <div><label for="periodLen">Period length</label><input id="periodLen" type="number" required min="1" max="14" step="1" inputmode="numeric" value="${Number(mine.settings.period_len)||5}"></div></div>
   <button type="submit">Save sharing</button></form>
   <p class="muted">Opting out hides everything from your partner straight away when you save. Your own logs stay here for you — delete any log above whenever you like.</p>
   <button type="button" class="small" onclick="deleteAllCare()">Withdraw consent &amp; erase all Care data</button></div>${partnerHtml}`;
   focusHeading(true); }
-window.logCare=async()=>{ try{ await post('/api/care/log',{start_date:$('#careDate').value,consent:$('#careConsent')?.checked===true}); render(); }catch(e){ toast(e.message); } };
+window.logCare=async()=>{ const tab=TAB; try{
+  const consentBox=$('#careConsent');
+  if(consentBox&&!consentBox.checked){
+    consentBox.focus({preventScroll:true});
+    throw new Error('Tick the consent box first — your health data, your explicit say-so.'); }
+  await post('/api/care/log',{start_date:$('#careDate').value,consent:consentBox?.checked===true});
+  renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.deleteAllCare=async()=>{ const c=prompt('Withdraw Care consent and erase ALL Care logs/settings? Type DELETE'); if(c!=='DELETE')return;
-  try{ await api('/api/care/all',{method:'DELETE',body:{confirm:'DELETE'}}); toast('Care data erased. Consent withdrawn.'); render(); }catch(e){ toast(e.message); } };
+  const tab=TAB;
+  try{ await api('/api/care/all',{method:'DELETE',body:{confirm:'DELETE'}}); toast('Care data erased. Consent withdrawn.'); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.deleteCareLog=async id=>{ if(!confirm('Delete this log?'))return;
-  try{ await api(`/api/care/log/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
-window.saveCare=async()=>{ try{ await api('/api/care/settings',{method:'PATCH',body:{sharing:$('#hideCycle')?.checked?'private':$('#sharing').value,cycle_len:+$('#cycleLen').value,period_len:+$('#periodLen').value}});
-  toast('Saved. Your body, your rules. 🌙'); render(); }catch(e){ toast(e.message); } };
+  const tab=TAB;
+  try{ await api(`/api/care/log/${id}`,{method:'DELETE',body:{}}); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.saveCare=async()=>{ const tab=TAB; try{ await api('/api/care/settings',{method:'PATCH',body:{sharing:$('#hideCycle')?.checked?'private':$('#sharing').value,cycle_len:+$('#cycleLen').value,period_len:+$('#periodLen').value}});
+  toast('Saved. Your body, your rules. 🌙'); renderIfTab(tab); }catch(e){ toast(e.message); } };
 
 // ---------- Us / Premium / privacy ----------
 async function usView(){ const u=ME.user; const gen=GEN;
@@ -690,10 +849,10 @@ async function usView(){ const u=ME.user; const gen=GEN;
     · ${esc(g.plan)} · ${esc(g.currency)} ${(Number(g.amount)||0).toLocaleString()} · <b>${esc(String(g.status||'').replace('_',' '))}</b>
     ${g.expiresAt?`· until ${new Date(g.expiresAt).toLocaleDateString()}`:''} · renewal: ${esc(g.renewal==='partner_pending'?'asking partner (only if they accept)':g.renewal)}
     ${g.kind==='gift'?` <span class="pill">${g.reveal==='surprise'?(g.seen?'💌 Surprise reveal opened':'💌 Surprise reveal — not opened yet'):'Quiet unlock'}</span>`:''}
-    ${g.mine&&['pending_payment','active'].includes(g.status)?`<button type="button" class="small" onclick="cancelGift(${g.id})">${g.status==='pending_payment'?'Cancel':'Stop renewal'}</button>`:''}
-    ${g.forMe&&g.renewal!=='partner'&&g.status==='active'?`<button type="button" class="small" onclick="takeOverRenewal(${g.id})">I'll renew it next time ♥</button>`:''}</p>`).join('');
+    ${g.mine&&['pending_payment','active'].includes(g.status)?`<button type="button" class="small" aria-label="${g.status==='pending_payment'?'Cancel':'Stop renewal for'} Premium ${esc(g.plan)}" onclick="cancelGift(${g.id})">${g.status==='pending_payment'?'Cancel':'Stop renewal'}</button>`:''}
+    ${g.forMe&&g.renewal!=='partner'&&g.status==='active'?`<button type="button" class="small" aria-label="Take over renewing Premium ${esc(g.plan)}" onclick="takeOverRenewal(${g.id})">I'll renew it next time ♥</button>`:''}</p>`).join('');
   const profileHtml=`
-  ${reveal?`<div class="card gift-reveal"><span class="pill">💌 Surprise reveal</span><div class="seal-sm">À</div><h2>For you, ${esc(u.special_name||u.name)} 💌</h2>
+  ${reveal?`<div class="card gift-reveal"><span class="pill">💌 Surprise reveal</span><div class="seal-sm" aria-hidden="true">À</div><h2>For you, ${esc(u.special_name||u.name)} 💌</h2>
     <p class="big">${esc(reveal.payerName||partnerName())} gifted you Ayanfe Premium ${esc(reveal.plan)}.</p>
     ${reveal.message?`<p class="big">“${esc(reveal.message)}”</p>`:''}
     <p class="muted">Both of you are unlocked${reveal.expiresAt?` until ${new Date(reveal.expiresAt).toLocaleDateString()}`:''}. You were charged nothing — this was a gift.</p>
@@ -706,10 +865,15 @@ async function usView(){ const u=ME.user; const gen=GEN;
   <p class="muted">${u.city?`Your place: <b>${esc(u.city)}${u.state||u.region?', '+esc(u.state||u.region):''}, ${esc(u.country||'')}</b> · ${esc(u.tz)} · ${esc(u.currency)}${u.customLocation?' · manual (no kilometres until you pick country/state/city)':''}<br>`:''}
   Not listed, or moved? <button type="button" class="linklike" id="prof-manual-toggle" aria-expanded="false" aria-controls="prof-manual" onclick="toggleManual('prof')">Type your location manually</button></p>
   ${manualLocHtml('prof',u)}
-  <label for="pstart">Relationship start date</label><input id="pstart" type="date" max="${new Date().toISOString().slice(0,10)}" value="${esc(ME.couple?.start_date||'')}">
+  <label for="pstart">Relationship start date</label><input id="pstart" type="date" max="${todayLocal()}" value="${esc(ME.couple?.start_date||'')}">
   <button type="submit">Save</button></form></div>`;
+  const planOf=id=>(META.plans||[]).find(pl=>pl.id===id)
+    ||{amount:id==='yearly'?10000:1000,currency:'NGN',per:id==='yearly'?'year':'month'};
+  const planPrice=id=>{ const pl=planOf(id);
+    const sym=pl.currency==='NGN'?'₦':esc(pl.currency)+' ';
+    return sym+(Number(pl.amount)||0).toLocaleString(); };
   const premiumHtml=ME.partner?`<div class="card"><h2>Ayanfe Premium <span class="gold">✦</span></h2>
-  <p><b>₦1,000/month</b> or <b>₦10,000/year</b> — one pays, both unlock. Pay for you both, or gift it to ${esc(partnerName())}.</p>
+  <p><b>${planPrice('monthly')}/month</b> or <b>${planPrice('yearly')}/year</b> — one pays, both unlock. Pay for you both, or gift it to ${esc(partnerName())}.</p>
   <p class="muted">Premium today unlocks <b>unlimited active goals</b> (free keeps 3) — and the option to gift that to your love.
   Everything else you see here — Ludo, the daily question, letters, dates and care — stays free for both of you.
   Safety, privacy, export and unlink are never paywalled.</p>
@@ -718,20 +882,20 @@ async function usView(){ const u=ME.user; const gen=GEN;
   <div class="row"><label class="choice"><input type="radio" name="paymode" value="us" checked onchange="syncGiftFields()"> Pay for us</label>
   <label class="choice"><input type="radio" name="paymode" value="gift" onchange="syncGiftFields()"> Gift Premium to ${esc(partnerName())} 💌</label></div></fieldset>
   <div id="giftFields" hidden>
-  <label for="giftMsg">Gift message (optional)</label><textarea id="giftMsg" rows="2" maxlength="500" autocapitalize="sentences" placeholder="For the one I chose — this year is ours."></textarea>
-  <div class="row"><div><label for="giftReveal">Reveal</label><select id="giftReveal">
+  <label for="giftMsg">Gift message (optional)</label><textarea id="giftMsg" rows="2" maxlength="500" autocapitalize="sentences" oninput="clearCheckoutConfirm()" placeholder="For the one I chose — this year is ours."></textarea>
+  <div class="row"><div><label for="giftReveal">Reveal</label><select id="giftReveal" onchange="clearCheckoutConfirm()">
     <option value="surprise">Surprise letter reveal 💌</option><option value="quiet">Quiet — just unlock us</option></select></div>
-  <div><label for="giftRenewal">When it ends</label><select id="giftRenewal">
+  <div><label for="giftRenewal">When it ends</label><select id="giftRenewal" onchange="clearCheckoutConfirm()">
     <option value="payer">I renew it</option><option value="none">One period only, no renewal</option>
     <option value="partner">Ask ${esc(partnerName())} to take over (only if they accept)</option></select></div></div></div>
-  <div class="row"><button type="button" class="checkout-btn" onclick="checkout('monthly')">₦1,000 / month</button>
-  <button type="button" class="checkout-btn" onclick="checkout('yearly')">₦10,000 / year</button></div>
+  <div class="row"><button type="button" class="checkout-btn" data-plan="monthly" onclick="checkout('monthly')">${planPrice('monthly')} / month</button>
+  <button type="button" class="checkout-btn" data-plan="yearly" onclick="checkout('yearly')">${planPrice('yearly')} / year</button></div>
   <div id="checkoutConfirm" aria-live="polite"></div>
   <p class="muted">A gift is one payment for the period you choose. ${esc(partnerName())} is never charged, and renewal only moves to them if they personally accept it. Cancel stops renewal; time already paid for runs to its expiry. Refunds follow the payment provider/store policy.</p>
   ${giftRows?`<h3>Payments &amp; gifts</h3>${giftRows}`:''}
   ${legalLinksHtml}</div>`:'';
   const blockedRows=(safety.blocks||[]).map(b=>`<p class="muted">Blocked: <b>${esc(b.name||'Former partner')}</b>
-    <button type="button" class="small" onclick="unblockPartner(${Number(b.userId)})">Unblock</button></p>`).join('');
+    <button type="button" class="small" aria-label="Unblock ${esc(b.name||'former partner')}" onclick="unblockPartner(${Number(b.userId)})">Unblock</button></p>`).join('');
   const safetyHtml=`<div class="card"><h2>Safety</h2>
   ${ME.partner?`<p class="muted">If something feels wrong, you can report ${esc(partnerName())} or content they shared.
   Reports are stored for review and your partner is <b>not</b> notified. Reporting does not unlink you —
@@ -778,7 +942,11 @@ async function usView(){ const u=ME.user; const gen=GEN;
       <p class="muted">Push inside the installed app switches on when our launch notification setup is live.
       Nothing is broken and there is nothing for you to do — discreet web notifications work in your browser meanwhile.</p>`
     :`<button type="button" class="small" id="notifBtn" onclick="enableNotifications()">Turn on notifications 🔔</button>`}
-  <button type="button" class="small" onclick="location.href='/api/export'">Export my data</button>
+  <form onsubmit="event.preventDefault();changePassword()">
+  <label for="curPass">Current password</label><input id="curPass" type="password" autocomplete="current-password" required>
+  <label for="newPass">New password</label><input id="newPass" type="password" autocomplete="new-password" minlength="8" required>
+  <button type="submit" class="small">Change password</button></form>
+  <button type="button" class="small" onclick="exportData()">Export my data</button>
   ${ME.partner?`<button type="button" class="small" onclick="unlink()">Unlink partner</button>`:''}
   <button type="button" class="small" onclick="deleteAccount()">Delete my account</button>
   <button type="button" class="small" onclick="logout()">Log out</button>
@@ -787,6 +955,12 @@ async function usView(){ const u=ME.user; const gen=GEN;
   else { needPartner(); $('#app').innerHTML+='<div class="dark">'+profileHtml+safetyHtml+privacyHtml+'</div>'; }
   initPicker('prof',u); if(u.customLocation) toggleManual('prof');
   syncGiftFields(); updateNotifBtn(); focusHeading(true); }
+window.changePassword=async()=>{ try{
+  const d=await post('/api/password/change',{currentPassword:$('#curPass').value,newPassword:$('#newPass').value});
+  toast(d.note||'Password changed ❤️'); $('#curPass').value=''; $('#newPass').value='';
+  }catch(e){ toast(e.message); } };
+window.clearCheckoutConfirm=()=>{ const box=$('#checkoutConfirm');
+  if(box&&box.innerHTML){ box.innerHTML=''; window._pendingCheckout=null; } };
 window.syncGiftFields=()=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
   const el=$('#giftFields'); if(el) el.hidden=mode!=='gift';
   const box=$('#checkoutConfirm'); if(box) box.innerHTML=''; window._pendingCheckout=null; };
@@ -802,7 +976,9 @@ async function updateNotifBtn(){ const btn=$('#notifBtn'); if(!btn)return;
     if(sub&&Notification.permission==='granted'){ btn.textContent='Notifications on 🔔'; btn.disabled=true; return; }
   }catch{}
   btn.textContent='Turn on notifications 🔔'; btn.disabled=false; }
-window.saveProfile=async()=>{ try{ let loc=readLoc('prof');
+window.saveProfile=async()=>{ const tab=TAB; try{
+  if(!$('#pname').value.trim()) throw new Error('Your name cannot be blank, my love.');
+  let loc=readLoc('prof');
   if(!loc){ // Name-only save: allowed when location was not touched.
     const init=LOC.prof?.initial||{};
     const touched=($('#prof-country')?.value||'')!==(init.country||'')
@@ -810,13 +986,18 @@ window.saveProfile=async()=>{ try{ let loc=readLoc('prof');
       ||($('#prof-city')?.value||'')!==(init.city||'')
       ||($('#prof-manual')?.style.display!=='none'&&!ME.user.customLocation
         &&($('#prof-mcity')?.value||$('#prof-mcountry')?.value));
-    if(touched) throw new Error('Finish picking your country, then state, then city to change your place — your name is not saved yet.');
+    if(touched) throw new Error($('#prof-manual')?.style.display!=='none'
+      ?'Type your city and country to change your place — your name is not saved yet.'
+      :'Finish picking your country, then state, then city to change your place — your name is not saved yet.');
     loc={}; }
-  await api('/api/profile',{method:'PATCH',body:{name:$('#pname').value,special_name:$('#pspecial').value,...loc}});
+  await api('/api/profile',{method:'PATCH',body:{name:$('#pname').value.trim(),special_name:$('#pspecial').value.trim(),...loc}});
   if(ME.couple) await api('/api/couple',{method:'PATCH',body:{start_date:$('#pstart').value||null}});
-  ME=await api('/api/me'); toast('Saved ♥'); render(); }catch(e){ toast(e.message); } };
+  ME=await api('/api/me'); toast('Saved ♥'); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.checkout=plan=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
-  const price=plan==='yearly'?'₦10,000 for one year':'₦1,000 for one month';
+  const pl=(META.plans||[]).find(x=>x.id===plan);
+  const price=pl?((pl.currency==='NGN'?'₦':esc(pl.currency)+' ')
+    +(Number(pl.amount)||0).toLocaleString()+' for one '+pl.per)
+    :(plan==='yearly'?'₦10,000 for one year':'₦1,000 for one month');
   window._pendingCheckout={plan,mode,message:mode==='gift'?($('#giftMsg')?.value||''):'' ,
     reveal:mode==='gift'?$('#giftReveal')?.value:undefined,
     renewal:mode==='gift'?$('#giftRenewal')?.value:undefined};
@@ -826,48 +1007,74 @@ window.checkout=plan=>{ const mode=document.querySelector('input[name=paymode]:c
     Premium unlocks unlimited active goals for both of you. ${mode==='gift'?esc(partnerName())+' is never charged.':''}</p>
     ${window._pendingCheckout.message?`<p class="muted">Your message: “${esc(window._pendingCheckout.message)}”</p>`:''}
     <div class="row"><button type="button" id="confirmCheckoutBtn" onclick="confirmCheckout()">Yes, continue ♥</button>
-    <button type="button" class="small" onclick="document.querySelector('#checkoutConfirm').innerHTML=''">Not yet</button></div></div>`;
+    <button type="button" class="small" onclick="cancelCheckoutConfirm()">Not yet</button></div></div>`;
   $('#confirmCheckoutBtn')?.focus(); };
+window.cancelCheckoutConfirm=()=>{ const plan=window._pendingCheckout?.plan;
+  window._pendingCheckout=null;
+  const box=$('#checkoutConfirm'); if(box) box.innerHTML='';
+  document.querySelector(`.checkout-btn[data-plan="${plan||'monthly'}"]`)
+    ?.focus({preventScroll:true}); };
 window.confirmCheckout=async()=>{ const c=window._pendingCheckout; if(!c||window._checkoutBusy)return;
+  const tab=TAB;
   window._checkoutBusy=true;
   document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=true);
   try{ const d=await post('/api/premium/checkout',c);
-    toast(d.note||'Premium is on its way ♥'); ME=await api('/api/me'); render(); }
+    toast(d.note||'Premium is on its way ♥'); ME=await api('/api/me'); renderIfTab(tab); }
   catch(e){ // Keep every field exactly as typed — no re-render on error.
     toast(friendlyError(e.message));
     const box=$('#checkoutConfirm');
     if(box) box.innerHTML=`<div class="card confirm-card" role="alert"><h3>Not charged, my love</h3>
       <p>${esc(friendlyError(e.message))}</p>
       <p class="muted">Your choices above are kept just as you left them.</p></div>`;
-    box.querySelector('[role="alert"]')?.setAttribute('tabindex','-1');
-    box.querySelector('[role="alert"]')?.focus({preventScroll:true});
+    if(box){ box.querySelector('[role="alert"]')?.setAttribute('tabindex','-1');
+      box.querySelector('[role="alert"]')?.focus({preventScroll:true}); }
   } finally{ window._checkoutBusy=false;
     document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=false); } };
-window.cancelGift=async id=>{ try{ await post(`/api/premium/gifts/${id}/cancel`);
-  toast('Done. Paid time runs to its expiry; nothing renews.'); render(); }catch(e){ toast(e.message); } };
-window.seenGift=async id=>{ try{ await post(`/api/premium/gifts/${id}/seen`); render(); }catch(e){ toast(e.message); } };
+window.cancelGift=async id=>{ if(!confirm('Cancel this Premium? Paid time runs to its expiry and nothing renews.'))return;
+  const tab=TAB;
+  try{ await post(`/api/premium/gifts/${id}/cancel`);
+  toast('Done. Paid time runs to its expiry; nothing renews.'); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.seenGift=async id=>{ const tab=TAB;
+  try{ await post(`/api/premium/gifts/${id}/seen`); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.takeOverRenewal=async id=>{ if(!confirm('Take over renewing Premium next time? You will only be charged when you pay then — nothing today.'))return;
+  const tab=TAB;
   try{ await post(`/api/premium/gifts/${id}/renewal`,{renewal:'partner'});
-  toast('Noted, with love. You renew next time ♥'); render(); }catch(e){ toast(e.message); } };
+  toast('Noted, with love. You renew next time ♥'); renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.unlink=async()=>{ if(prompt('Type UNLINK to disconnect from your partner. Shared couple data is deleted.')!=='UNLINK')return;
   try{ await post('/api/couple/unlink',{confirm:'UNLINK'}); ME=await api('/api/me'); render(); }catch(e){ toast(e.message); } };
-window.submitReport=async()=>{ try{
+window.submitReport=async()=>{ const tab=TAB; try{
+  if($('#reportTarget').value==='content'&&!$('#reportDetails').value.trim())
+    throw new Error('Tell us what content, and where you saw it — details help us act.');
   const d=await post('/api/safety/report',{target:$('#reportTarget').value,
-    reason:$('#reportReason').value,details:$('#reportDetails').value});
+    reason:$('#reportReason').value,details:$('#reportDetails').value.trim()});
   toast(d.note||'Report received.');
+  let unlinked=false;
   if(d.suggestion&&ME.partner&&confirm(d.suggestion+'\n\nUnlink now?')){
     if(prompt('Type UNLINK to disconnect from your partner. Shared couple data is deleted.')==='UNLINK'){
-      await post('/api/couple/unlink',{confirm:'UNLINK'}); ME=await api('/api/me'); } }
-  render(); }catch(e){ toast(e.message); } };
+      await post('/api/couple/unlink',{confirm:'UNLINK'}); ME=await api('/api/me'); unlinked=true; } }
+  if(unlinked) render(); else renderIfTab(tab); }catch(e){ toast(e.message); } };
 window.blockPartner=async()=>{ if(prompt('Type BLOCK to block '+partnerName()+'. This unlinks you, deletes shared couple data, and stops them reconnecting with you.')!=='BLOCK')return;
   try{ const d=await post('/api/safety/block',{confirm:'BLOCK'});
     toast(d.note||'Blocked and unlinked.'); ME=await api('/api/me'); render(); }catch(e){ toast(e.message); } };
 window.unblockPartner=async id=>{ if(!confirm('Unblock this person? Nothing reconnects automatically — connecting again needs a fresh invite code.'))return;
+  const tab=TAB;
   try{ const d=await api('/api/safety/block',{method:'DELETE',body:{userId:id}});
-    toast(d.note||'Unblocked.'); render(); }catch(e){ toast(e.message); } };
+    toast(d.note||'Unblocked.'); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.exportData=async()=>{ if(isNativeShell()){ location.href='/api/export'; return; }
+  try{ const data=await api('/api/export');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a'); a.href=url; a.download='ayanfe-my-data.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),4000);
+    toast('Your data is downloading 💌'); }
+  catch(e){ if(e.message) toast(e.message); } };
 window.deleteAccount=async()=>{ if(prompt('Type DELETE to permanently delete your account and data.')!=='DELETE')return;
   try{ await api('/api/account',{method:'DELETE',body:{confirm:'DELETE'}}); location.reload(); }catch(e){ toast(e.message); } };
-window.logout=async()=>{ try{ await post('/api/logout'); }catch{} location.reload(); };
+window.logout=async()=>{ try{ await post('/api/logout'); }
+  catch{ toast('Could not log out — check your connection and try again. You are still signed in.');
+    return; }
+  location.reload(); };
 // Push: subscription is stored server-side now; sending switches on when
 // FCM/VAPID keys land in launch week (server says so honestly via config).
 window.enableNotifications=async()=>{ try{
@@ -879,13 +1086,14 @@ window.enableNotifications=async()=>{ try{
   const perm=await Notification.requestPermission();
   if(perm!=='granted') return toast('No problem — notifications stay off.');
   const reg=await navigator.serviceWorker.ready;
-  const key=Uint8Array.from(atob(cfg.vapidPublicKey.replace(/-/g,'+').replace(/_/g,'/')),
+  const b64=cfg.vapidPublicKey.replace(/-/g,'+').replace(/_/g,'/');
+  const key=Uint8Array.from(atob(b64+'='.repeat((4-b64.length%4)%4)),
     c=>c.charCodeAt(0));
   const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
   await post('/api/push/subscribe',{endpoint:sub.endpoint,keys:sub.toJSON().keys,platform:'web'});
   toast('Notifications on 🔔 Discreet ones: “You have something from your love.”');
   updateNotifBtn();
-  }catch(e){ toast(e.message); updateNotifBtn(); } };
+  }catch(e){ toast(friendlyError(e.message)); updateNotifBtn(); } };
 
 // Double-tap guard: a second tap/Enter while a request is in flight joins
 // the first instead of creating a duplicate goal/date/letter/report/invite.
@@ -902,9 +1110,9 @@ function once(key,fn){ return (...args)=>{ const k=key+':'+(args[0]??'');
   return _inFlight[k]; }; }
 ['doAuth','doReset','forgotPassword','makeInvite','shareInvite','acceptInvite',
  'answerToday','addGoal','checkin','doneGoal','weeklyReview','addDate','deleteDate',
- 'contribute','makeLetter','closeLetter','deleteLetter','reportContent','logCare','deleteCareLog','deleteAllCare','saveCare','saveProfile',
+ 'contribute','makeLetter','closeLetter','reopenLetter','deleteLetter','deleteLetterAnswer','reportContent','changePassword','logCare','deleteCareLog','deleteAllCare','saveCare','saveProfile',
  'cancelGift','seenGift','takeOverRenewal','unlink','submitReport','blockPartner',
- 'unblockPartner','deleteAccount','logout','enableNotifications','saveGameMemory',
+ 'unblockPartner','deleteAccount','logout','enableNotifications','saveGameMemory','exportData',
  'shakeJar'].forEach(n=>{ if(typeof window[n]==='function'){
    const f=window[n]; window[n]=once(n,(...a)=>f(...a)); } });
 

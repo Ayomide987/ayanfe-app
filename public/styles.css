@@ -131,3 +131,39 @@ input,select,textarea{border-color:#a97c50}
 .skip:focus{left:0}
 
 .chips>*{flex:0 1 auto}
+
+/* Round-4 audit fixes */
+/* Toast must never swallow taps on the content beneath it */
+#toast{pointer-events:none;top:calc(16px + env(safe-area-inset-top))}
+/* Notch / status-bar clearance in standalone + edge-to-edge shells */
+#app{padding-top:calc(22px + env(safe-area-inset-top))}
+/* Solo Us wraps cream cards in .dark: gold links there were 1.58:1 */
+.dark .card a{color:#a63d5e}
+.dark .card a:focus-visible{outline-color:#6d1f3c}
+/* Font shorthand needs a real fallback stack if Outfit fails to load */
+button{font-family:Outfit,system-ui,sans-serif}
+.geo-opt{font-family:Outfit,system-ui,sans-serif}
+/* Decorative hearts are not content for screen readers */
+.hearts::before,.hearts::after{content:"♥ ♥ ♥ ♥ ♥" / ""}
+/* Keyboard-focusable game log shows where focus is */
+.log:focus-visible{outline:3px solid #6d1f3c;outline-offset:2px}
+/* Geo options reached by arrow keys need a clear focus state */
+.geo-opt:focus-visible{background:#fff8ec;border-color:#6d1f3c}
+/* Very narrow / large-text: two-column rows stack instead of crushing */
+@media (max-width:340px){
+  .row{flex-direction:column;align-items:stretch}
+  .row>*{width:100%}
+  #nav{flex-direction:row}
+  .goal-sides{flex-direction:column}
+  h1{font-size:34px}
+}
+@media (prefers-contrast:more){
+  .muted{opacity:.92}
+  input,select,textarea,.choice,.geo-opt,.line-chip{border-width:2px}
+  #nav button{opacity:1}
+}
+
+@media (max-width:340px){
+  .row.chips{flex-direction:row;flex-wrap:wrap}
+  .row.chips>*{width:auto}
+}

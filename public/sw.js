@@ -3,7 +3,7 @@
 // ONLY the allowlisted shell files are ever cached. API, letters, legal
 // pages and any URL with a query string (invite codes, password-reset
 // tokens) are always network and never touch Cache Storage.
-const CACHE='ayanfe-shell-v6-swr';
+const CACHE='ayanfe-shell-v7-swr';
 const SHELL=['/','/styles.css','/app.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys()
@@ -43,11 +43,17 @@ self.addEventListener('fetch',e=>{ const u=new URL(e.request.url);
     return fresh||Response.error();
   })); });
 // Discreet by default: never put private content on a lock screen.
-self.addEventListener('push',e=>{ let title='Ayanfe', body='You have something from your love 💌';
-  try{ const d=e.data?e.data.json():{}; title=d.title||title; body=d.body||body; }catch{}
+self.addEventListener('push',e=>{ let title='Ayanfe', body='You have something from your love 💌', url='/';
+  try{ const d=e.data?e.data.json():{}; title=d.title||title; body=d.body||body;
+    // Only same-origin app paths may ride a notification — never an
+    // attacker-supplied absolute/protocol-relative URL.
+    if(typeof d.url==='string'&&/^\/(?![/\\])/.test(d.url)) url=d.url; }catch{}
   e.waitUntil(self.registration.showNotification(title,
-    {body,icon:'/icon-192.png',badge:'/icon-192.png',tag:'ayanfe'})); });
+    {body,icon:'/icon-192.png',badge:'/icon-192.png',tag:'ayanfe',data:{url}})); });
 self.addEventListener('notificationclick',e=>{ e.notification.close();
-  e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(list=>{
-    for(const c of list) if('focus' in c) return c.focus();
-    return clients.openWindow('/'); })); });
+  const target=(e.notification.data&&e.notification.data.url)||'/';
+  e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(async list=>{
+    for(const c of list){ if('focus' in c){ await c.focus();
+      if(target!=='/'&&'navigate' in c){ try{ await c.navigate(target); }catch{} }
+      return; } }
+    return clients.openWindow(target); })); });

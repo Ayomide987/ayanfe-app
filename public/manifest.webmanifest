@@ -27,16 +27,21 @@
       "purpose": "any"
     }
   ],
-  "name": "Ayanfe \u2014 for the one you chose",
+  "name": "Ayanfe — for the one you chose",
   "short_name": "Ayanfe",
   "start_url": "/",
   "theme_color": "#2b0f1c",
-  "description": "A private home for two \u2014 for the one you chose.",
+  "description": "A private home for two — for the one you chose.",
   "id": "/",
   "scope": "/",
   "lang": "en",
   "categories": [
     "lifestyle",
     "social"
+  ],
+  "dir": "ltr",
+  "display_override": [
+    "standalone",
+    "minimal-ui"
   ]
 }
