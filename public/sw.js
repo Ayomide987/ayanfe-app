@@ -1,7 +1,9 @@
 // PWA shell cache, stale-while-revalidate: serve the cached shell instantly,
 // refresh it from the network in the background for next time.
-// API and letters are always network (private/live data).
-const CACHE='ayanfe-shell-v5-swr';
+// ONLY the allowlisted shell files are ever cached. API, letters, legal
+// pages and any URL with a query string (invite codes, password-reset
+// tokens) are always network and never touch Cache Storage.
+const CACHE='ayanfe-shell-v6-swr';
 const SHELL=['/','/styles.css','/app.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys()
@@ -9,9 +11,28 @@ self.addEventListener('activate',e=>e.waitUntil(caches.keys()
   .then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{ const u=new URL(e.request.url);
   if(e.request.method!=='GET'||u.origin!==self.location.origin) return;
-  if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/l/')||u.pathname==='/privacy'||u.pathname==='/terms') return;
+  if(e.request.headers.get('range')) return;
+  // Navigations (including /?invite=… and /?reset=…): serve the cached
+  // shell so the app opens offline; the query stays in the address bar for
+  // the app to read, and is never stored. Revalidate '/' in background.
+  if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/l/')
+     ||u.pathname==='/privacy'||u.pathname==='/terms') return;
+  if(e.request.mode==='navigate'){
+    const network=fetch('/').then(r=>{
+      if(r&&r.ok) return caches.open(CACHE).then(c=>c.put('/',r.clone())).then(()=>r);
+      return r; }).catch(()=>null);
+    e.waitUntil(network);
+    e.respondWith(caches.open(CACHE).then(async cache=>{
+      const cached=await cache.match('/');
+      if(cached) return cached;
+      const fresh=await network;
+      return fresh||Response.error();
+    }));
+    return;
+  }
+  if(!SHELL.includes(u.pathname)||u.search) return; // everything else: network
   const network=caches.open(CACHE).then(cache=>fetch(e.request).then(r=>{
-      if(r&&r.ok) cache.put(e.request,r.clone());
+      if(r&&r.ok&&r.type==='basic') cache.put(e.request,r.clone());
       return r;
     })).catch(()=>null);
   e.waitUntil(network); // keep the worker alive to finish revalidating
@@ -19,9 +40,7 @@ self.addEventListener('fetch',e=>{ const u=new URL(e.request.url);
     const cached=await cache.match(e.request);
     if(cached) return cached; // stale, revalidating in the background
     const fresh=await network;
-    if(fresh) return fresh;
-    // Offline with nothing cached for this URL: fall back to the shell.
-    return (await cache.match('/'))||Response.error();
+    return fresh||Response.error();
   })); });
 // Discreet by default: never put private content on a lock screen.
 self.addEventListener('push',e=>{ let title='Ayanfe', body='You have something from your love 💌';

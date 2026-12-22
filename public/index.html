@@ -13,9 +13,11 @@
 <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/styles.css"></head>
-<body><div id="app"></div>
-<nav id="nav" hidden aria-label="Main"></nav>
+<body><a class="skip" href="#nav">Skip to menu</a><main id="app"></main>
+<nav id="nav" hidden aria-label="Main" tabindex="-1"></nav>
+<noscript><div class="card"><h1>Ayanfe</h1><p>Ayanfe needs JavaScript to open your home for two. Please enable JavaScript, then reload.</p></div></noscript>
 <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <script src="/app.js"></script></body></html>

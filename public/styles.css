@@ -89,3 +89,45 @@ button.piece.legal::after{content:"";position:absolute;inset:-7px;border-radius:
 #nav button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;line-height:1.15}
 #nav button span:first-child{font-size:16px}
 @media (max-width:380px){#nav button{font-size:10px}}
+
+/* Round-3 audit fixes */
+/* Long unbroken names/words (any script) must wrap, never widen the page:
+   a 45-char unbroken partner name used to blow a 320px phone out to 789px. */
+body{overflow-wrap:break-word}
+h1,h2,h3,p,b,button,.pill,.big,label{overflow-wrap:anywhere}
+p,b,h2,h3,button,.pill{unicode-bidi:plaintext}
+button{max-width:100%}
+.row>*{min-width:0}
+fieldset.plain{min-width:0}
+.card{min-width:0}
+.pill{max-width:100%}
+/* Touch targets: small buttons/links were 19-34px tall */
+button.small{min-height:44px;padding:10px 16px}
+button.linklike{display:inline-flex;align-items:center;min-height:44px;padding:4px 2px}
+.card p a{display:inline-block;padding:8px 2px}
+.geo-opt{min-height:48px}
+.choice{min-height:48px}
+#app{padding-bottom:calc(118px + env(safe-area-inset-bottom))}
+/* Focus ring visible on cream cards too (gold alone was 2.1:1 there) */
+:focus-visible{outline:3px solid #d9a441;outline-offset:2px;box-shadow:0 0 0 6px #6d1f3c}
+/* Field boundaries + placeholder meet contrast minimums */
+input,select,textarea{border-color:#a97c50}
+.choice,.geo-opt,.line-chip{border-color:#a97c50}
+::placeholder{color:#6b4a5a;opacity:1}
+.progress{border:1px solid #a97c50}
+/* Board: cap on wide/landscape screens so pieces stay proportionate */
+.board{max-width:520px;margin:0 auto}
+@media (max-width:380px){.board{margin:0 -12px;max-width:none}}
+/* Large text: nav labels wrap instead of clipping */
+#nav button{white-space:normal;overflow:visible;overflow-wrap:anywhere}
+/* Windows forced-colors: keep piece/board colours distinguishable */
+@media (forced-colors:active){
+  .piece,.cell,.progress i,.pill{forced-color-adjust:none}
+  button{border:1px solid ButtonText}
+}
+/* Skip link */
+.skip{position:absolute;left:-9999px;top:0;background:#fff8ec;color:#6d1f3c;
+  padding:12px 18px;border-radius:0 0 12px 0;font-weight:700;z-index:20}
+.skip:focus{left:0}
+
+.chips>*{flex:0 1 auto}

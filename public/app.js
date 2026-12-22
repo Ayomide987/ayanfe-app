@@ -3,12 +3,16 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let META=null, ME=null, TAB='today', pollTimer=null, GEN=0, _wantFocus=true;
 const nextGen=()=>++GEN, isGen=g=>g===GEN;
-function focusHeading(){ if(!_wantFocus) return; _wantFocus=false;
+function focusHeading(force){ if(!force&&!_wantFocus) return; _wantFocus=false;
   const h=document.querySelector('#app h1, #app h2'); if(h){ h.tabIndex=-1; h.focus({preventScroll:true}); } }
 const loadingHtml=msg=>header()+`<div class="card" role="status" aria-live="polite"><h2>${esc(msg)}</h2><p class="muted">One moment, my love…</p></div>`;
 const errorHtml=(msg)=>header()+`<div class="card" role="alert"><h2>That didn't load</h2>
   <p>${esc(friendlyError(msg))}</p><button type="button" onclick="render()">Try again</button></div>`;
 function friendlyError(msg){ const m=String(msg||'Something went wrong.');
+  if(/failed to fetch|networkerror|load failed|network request failed/i.test(m))
+    return 'You seem to be offline, my love. Check your connection — nothing was lost, and this page will retry when you are back.';
+  if(/timed out|timeout|aborted/i.test(m))
+    return 'That took too long — the server may be waking up. Give it a moment and try again; nothing was charged or lost.';
   if(/SQUAD|SECRET|_KEY|not configured|checkout wiring|payments? (are )?not/i.test(m))
     return "Payments aren't open just yet — nothing was charged. Your choice is saved as pending, and we'll let you know as soon as checkout opens.";
   return m.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g,'').replace(/\s{2,}/g,' ').trim()||'Something went wrong.'; }
@@ -21,16 +25,31 @@ window.copyText=copyText;
 const fmtDate=v=>{ if(!v) return '—'; const m=String(v).match(/^(\d{4})-(\d{2})-(\d{2})/);
   const d=m?new Date(+m[1],+m[2]-1,+m[3]):new Date(v);
   return isNaN(d)?String(v):d.toLocaleDateString([],{weekday:'short',day:'numeric',month:'short',year:'numeric'}); };
-function toast(msg){ const t=$('#toast'); t.textContent=msg;
+function toast(msg){ if(!msg) return; const t=$('#toast'); t.textContent=msg;
   t.style.visibility='visible'; t.style.opacity='1';
-  clearTimeout(t._h); t._h=setTimeout(()=>{ t.style.opacity='0'; t.style.visibility='hidden'; },3400); }
-async function api(path,opts={}){ const csrf=document.cookie.match(/ay_csrf=([^;]+)/)?.[1]||'';
-  const r=await fetch(path,{headers:{'Content-Type':'application/json','x-csrf':decodeURIComponent(csrf)},...opts,
-    body:opts.body?JSON.stringify(opts.body):undefined});
+  clearTimeout(t._h); t._h=setTimeout(()=>{ t.style.opacity='0'; t.style.visibility='hidden'; },Math.min(9000,3400+String(msg).length*45)); }
+async function api(path,opts={}){ let csrf=document.cookie.match(/ay_csrf=([^;]+)/)?.[1]||'';
+  try{ csrf=decodeURIComponent(csrf); }catch{}
+  const ctrl=('AbortController' in window)?new AbortController():null;
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),60000):null;
+  let r;
+  try{ r=await fetch(path,{headers:{'Content-Type':'application/json','x-csrf':csrf},...opts,
+      signal:ctrl?ctrl.signal:undefined,
+      body:opts.body?JSON.stringify(opts.body):undefined}); }
+  catch(e){ throw new Error(friendlyError(e&&e.name==='AbortError'?'timed out':(e&&e.message))); }
+  finally{ if(timer)clearTimeout(timer); }
   const data=await r.json().catch(()=>({}));
+  if(r.status===401&&ME&&ME.user&&!/^\/api\/(login|register|password|me|meta)/.test(path)){
+    ME={user:null}; TAB='today'; render();
+    toast('Your session ended — log in again, my love.');
+    throw new Error(''); }
   if(!r.ok) throw new Error(friendlyError(data.error||'Something went wrong.'));
   return data; }
 const post=(p,b)=>api(p,{method:'POST',body:b||{}});
+const dayLabel=(when,now=new Date())=>{ const d=new Date(when); if(isNaN(d)) return '';
+  const start=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate());
+  const days=Math.round((start(d)-start(now))/864e5);
+  return days===0?'· today ♥':days===1?'· tomorrow ♥':days>1?`· in ${days} days ♥`:'· done ♥'; };
 const partnerName=()=>ME.partner?.special_name||ME.partner?.name||'your love';
 // Native shells (Android WebView / iOS WKWebView) have no web PushManager:
 // notifications there arrive with the launch push setup, so the button says
@@ -118,6 +137,7 @@ async function geoSearch(pfx,kind,q){ const L=LOC[pfx]||(LOC[pfx]={country:null,
       :`<p class="muted">Nothing listed matches — check the spelling, or type your location manually below.</p>`);
   }catch(e){ if(!stale()) box.innerHTML=`<p class="muted">${esc(e.message)}</p>`; } }
 window.geoPick=(pfx,kind,i)=>{ const L=LOC[pfx],it=L.results[kind][i]; if(!it)return;
+  const focusNext=id=>{ const el=$('#'+pfx+'-'+id); if(el&&!el.disabled) el.focus({preventScroll:true}); };
   $('#'+pfx+'-'+kind+'-results').innerHTML='';
   if(kind==='country'){ L.country=it; L.state=null; L.city=null;
     $('#'+pfx+'-country').value=it.name;
@@ -126,13 +146,14 @@ window.geoPick=(pfx,kind,i)=>{ const L=LOC[pfx],it=L.results[kind][i]; if(!it)re
     st.placeholder=it.stateCount===0?'No states/regions listed — go straight to your city':'Start typing — e.g. Oyo, Ontario';
     ct.value=''; ct.disabled=false; ct.placeholder='Start typing your city / town';
     $('#'+pfx+'-geo-note').textContent=it.name+' — now your state/region (or any), then your city. Time zone and currency come with your city.';
-    if(it.stateCount>0) geoSearch(pfx,'state',''); }
+    if(it.stateCount>0){ geoSearch(pfx,'state',''); focusNext('state'); } else focusNext('city'); }
   else if(kind==='state'){ L.state=it.any?null:it; L.city=null;
     $('#'+pfx+'-state').value=it.any?'Any state / region':it.name;
-    const ct=$('#'+pfx+'-city'); ct.value=''; ct.disabled=false; geoSearch(pfx,'city',''); }
+    const ct=$('#'+pfx+'-city'); ct.value=''; ct.disabled=false; geoSearch(pfx,'city',''); focusNext('city'); }
   else { L.city=it; $('#'+pfx+'-city').value=it.city;
     if(it.state&&!L.state){ L.state={name:it.state,code:it.stateCode}; $('#'+pfx+'-state').value=it.state; }
-    $('#'+pfx+'-geo-note').textContent=`${it.city}${it.state?', '+it.state:''}, ${it.country} · ${it.tz} · ${it.currency||''} — distance to your love will be real kilometres.`; } };
+    $('#'+pfx+'-geo-note').textContent=`${it.city}${it.state?', '+it.state:''}, ${it.country} · ${it.tz} · ${it.currency||''} — distance to your love will be real kilometres.`;
+    focusNext('city'); } };
 // Manual location fields, shared by signup + profile. Prefix keeps ids unique.
 const manualLocHtml=(pfx,u={})=>`<div id="${pfx}-manual" style="display:none">
   <label for="${pfx}-mcity">Your city (type it — anywhere in the world)</label><input id="${pfx}-mcity" autocomplete="address-level2" autocapitalize="words" value="${esc(u.customLocation?u.city||'':'')}" placeholder="e.g. Osogbo, Stoke-on-Trent, Kingston">
@@ -154,11 +175,24 @@ window.toggleManual=pfx=>{ const el=$('#'+pfx+'-manual'); const show=el.style.di
   if(btn){ btn.setAttribute('aria-expanded',String(show));
     btn.textContent=show?'Use the country / state / city picker instead':'Type your location manually'; } };
 
-async function boot(){ $('#app').innerHTML='<div class="card" role="status">Loading Ayanfe…</div>';
-  META=await api('/api/meta'); ME=await api('/api/me');
-  if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
-  render(); }
+async function boot(){ $('#app').innerHTML='<div class="card" role="status"><h1>Ayanfe</h1><p>Loading Ayanfe…</p></div>';
+  if('serviceWorker' in navigator&&location.protocol!=='file:'){
+    const hadController=!!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('/sw.js').then(reg=>{
+      reg.addEventListener('updatefound',()=>{ const sw=reg.installing;
+        if(sw&&hadController) sw.addEventListener('statechange',()=>{
+          if(sw.state==='activated') toast('A fresh version of Ayanfe is ready — it will greet you next time you open the app 💌'); }); });
+    }).catch(()=>{}); }
+  const waking=setTimeout(()=>{ const el=document.querySelector('#app .card p');
+    if(el&&el.textContent.startsWith('Loading')) el.textContent='Still opening — the server may be waking up. One moment, my love…'; },4000);
+  try{ [META,ME]=await Promise.all([api('/api/meta'),api('/api/me')]); }
+  finally{ clearTimeout(waking); }
+  try{ history.replaceState({tab:TAB},'',location.pathname+location.search); }catch{}
+  render();
+  try{ window.AyanfeNative&&window.AyanfeNative.onReady&&window.AyanfeNative.onReady(); }catch{} }
+const TAB_LABELS={today:'Today',goals:'Goals',dates:'Dates',letters:'Letters',ludo:'Ludo',care:'Care',us:'Us'};
 function render(){ clearInterval(pollTimer); nextGen();
+  document.title=(ME&&ME.user?TAB_LABELS[TAB]+' · ':'')+'Ayanfe — for the one you chose';
   if(!ME.user) return authView();
   const tabs=[['today','☀','Today'],['goals','◎','Goals'],['dates','♥','Dates'],['letters','💌','Letters'],['ludo','🎲','Ludo'],['care','🌙','Care'],['us','À','Us']];
   const nav=$('#nav'); nav.hidden=false;
@@ -166,7 +200,16 @@ function render(){ clearInterval(pollTimer); nextGen();
   nav.innerHTML=tabs.map(([id,icon,label])=>`<button type="button" class="${TAB===id?'on':''}" ${TAB===id?'aria-current="page"':''} aria-label="${label}" onclick="go('${id}')"><span aria-hidden="true">${icon}</span><span>${label}</span></button>`).join('');
   ({today:todayView,goals:goalsView,dates:datesView,letters:lettersView,ludo:ludoView,care:careView,us:usView}[TAB])();
 }
-window.go=t=>{ TAB=t; _wantFocus=true; render(); };
+window.go=t=>{ if(t===TAB&&ME&&ME.user){ window.scrollTo(0,0); return; }
+  TAB=t; _wantFocus=true;
+  try{ history.pushState({tab:t},'',location.pathname); }catch{}
+  render(); };
+window.addEventListener('popstate',e=>{ const t=e.state&&e.state.tab;
+  if(t&&TAB_LABELS[t]&&ME&&ME.user){ TAB=t; _wantFocus=true; render(); } });
+// Offline -> online: recover an error screen by itself, no tap needed.
+window.addEventListener('offline',()=>toast('You are offline, my love. Ayanfe will reconnect when you are back.'));
+window.addEventListener('online',()=>{ toast('Back online ♥');
+  if(document.querySelector('#app [role="alert"]')) render(); });
 const needPartner=()=>{ if(ME.partner) return false;
   const invite=new URLSearchParams(location.search).get('invite')||'';
   $('#app').innerHTML=`<div class="brand"><div class="seal">À</div><h1>Ayanfe</h1>
@@ -176,9 +219,9 @@ const needPartner=()=>{ if(ME.partner) return false;
   <button type="button" onclick="makeInvite()">Create invite code</button><div id="inviteOut"></div>
   <form onsubmit="event.preventDefault();acceptInvite()">
   <label for="code">Their invite code</label>
-  <input id="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" value="${esc(invite)}" placeholder="e.g. AB12CD34">
+  <input id="code" required maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" value="${esc(invite)}" placeholder="e.g. AB12CD34">
   ${invite?'<p class="muted">Your invite code is filled in — just connect when you are ready ♥</p>':''}
-  <label for="startDate">Relationship start date</label><input id="startDate" type="date" autocomplete="off">
+  <label for="startDate">Relationship start date</label><input id="startDate" type="date" max="${new Date().toISOString().slice(0,10)}" autocomplete="off">
   <button type="submit">Connect us ♥</button></form></div>`; focusHeading(); return true; };
 window.makeInvite=async()=>{ try{ const d=await post('/api/couple/invite');
   const link=location.origin+'/?invite='+encodeURIComponent(d.code);
@@ -203,7 +246,7 @@ function authView(){ $('#nav').hidden=true;
   <div class="card"><h2>Choose a new password</h2>
   <form onsubmit="event.preventDefault();doReset()">
   <label for="newPassword">New password</label>
-  <input id="newPassword" type="password" required minlength="8" autocomplete="new-password" placeholder="8+ characters">
+  <input id="newPassword" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="8+ characters">
   <button type="submit">Set my new password</button></form>
   <p class="muted">This signs out every device. Then log in with your new password.</p></div>`;
     focusHeading(); return; }
@@ -211,9 +254,9 @@ function authView(){ $('#nav').hidden=true;
   <p class="tag">Àyànfẹ́ — the one I specifically chose to love.</p></div>
   <div class="card"><h2 id="authTitle">Welcome home</h2>
   <form onsubmit="event.preventDefault();doAuth()">
-  <div id="nameRow"><label for="name">Your name</label><input id="name" required autocomplete="name" autocapitalize="words" placeholder="Tunde"></div>
-  <label for="email">Email</label><input id="email" type="email" required autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@example.com">
-  <label for="password">Password</label><input id="password" type="password" required minlength="8" autocomplete="new-password" placeholder="8+ characters">
+  <div id="nameRow"><label for="name">Your name</label><input id="name" required maxlength="80" autocomplete="name" autocapitalize="words" placeholder="Tunde"></div>
+  <label for="email">Email</label><input id="email" type="email" required maxlength="254" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder="you@example.com">
+  <label for="password">Password</label><input id="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="8+ characters">
   <div id="cityRow">${pickerHtml('reg')}
   <p class="muted">Not listed? <button type="button" class="linklike" id="reg-manual-toggle" aria-expanded="false" aria-controls="reg-manual" onclick="toggleManual('reg')">Type your location manually</button> — any city, country, time zone and currency.</p>
   ${manualLocHtml('reg')}</div>
@@ -260,8 +303,11 @@ const header=()=>`<div class="row" style="align-items:baseline"><h1 style="flex:
 <span class="pill">${ME.daysTogether!=null?ME.daysTogether+' days together ♥':'us ♥'}</span></div>
 <p class="muted">${esc(ME.user.special_name||ME.user.name)} &amp; ${esc(ME.partner?.special_name||ME.partner?.name||'—')}
 ${ME.distanceKm!=null?` · ${ME.distanceKm.toLocaleString()} km apart. Still us.`:(ME.partner?' · two clocks, one home ♥':'')}
-<br>${esc(ME.user.city||'')}${ME.user.state||ME.user.region?', '+esc(ME.user.state||ME.user.region):''}${ME.user.country?', '+esc(ME.user.country):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.user.tz})})
-${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.state||ME.partner.region?', '+esc(ME.partner.state||ME.partner.region):''}${ME.partner.country?', '+esc(ME.partner.country):''} (${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.partner.tz})})`:''}</p>`;
+<br>${esc(ME.user.city||'')}${ME.user.state||ME.user.region?', '+esc(ME.user.state||ME.user.region):''}${ME.user.country?', '+esc(ME.user.country):''} (<span data-clock-tz="${esc(ME.user.tz||'')}">${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.user.tz})}</span>)
+${ME.partner?` · ${esc(ME.partner.city||'')}${ME.partner.state||ME.partner.region?', '+esc(ME.partner.state||ME.partner.region):''}${ME.partner.country?', '+esc(ME.partner.country):''} (<span data-clock-tz="${esc(ME.partner.tz||'')}">${new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',timeZone:ME.partner.tz})}</span>)`:''}</p>`;
+setInterval(()=>{ document.querySelectorAll('[data-clock-tz]').forEach(el=>{
+  try{ el.textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',
+    timeZone:el.dataset.clockTz||undefined}); }catch{} }); },30000);
 
 async function todayView(){ if(needPartner())return; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading today…');
@@ -273,8 +319,8 @@ async function todayView(){ if(needPartner())return; const gen=GEN;
     <p class="big">${esc(d.question)}</p>
     ${d.myAnswer?`<h3>You said</h3><p>${esc(d.myAnswer)}</p>`:
       `<form onsubmit="event.preventDefault();answerToday()">
-       <label for="ans">Your answer</label>
-       <textarea id="ans" rows="4" required placeholder="Answer honestly — ${esc(partnerName())} sees it only after you both answer."></textarea>
+       <label for="ans">Your answer</label><p class="muted" id="ansHint">Sealed until you both answer — then you reveal together.</p>
+       <textarea id="ans" rows="4" required maxlength="2000" aria-describedby="ansHint" placeholder="Answer honestly — ${esc(partnerName())} sees it only after you both answer."></textarea>
        <button type="submit">Seal my answer</button></form>`}
     ${d.partnerAnswer?`<h3>${esc(partnerName())} said</h3><p class="big">“${esc(d.partnerAnswer)}”</p>`
       :`<p class="muted">${d.partnerAnswered?esc(partnerName())+' has answered — your turn to unlock both.':'Waiting for '+esc(partnerName())+' to answer too. Both answer, then reveal.'}</p>`}
@@ -282,7 +328,7 @@ async function todayView(){ if(needPartner())return; const gen=GEN;
     <div class="card"><h2>Tonight?</h2><p>One game of Ludo settles who makes tea.</p>
     <button type="button" class="small" onclick="go('ludo')">Play Ludo 🎲</button>
     <button type="button" class="small" onclick="go('letters')">Send a letter 💌</button></div>`;
-    focusHeading();
+    focusHeading(true);
   }catch(e){ if(isGen(gen)) $('#app').innerHTML=errorHtml(e.message); } }
 window.answerToday=async()=>{ try{ await post('/api/today/answer',{answer:$('#ans').value}); render(); }catch(e){ toast(e.message); } };
 
@@ -296,8 +342,8 @@ async function goalsView(){ if(needPartner())return; const gen=GEN;
   ${d.goals.map(g=>{ const mine=g.checkins.find(c=>c.user_id===ME.user.id);
     const theirs=g.checkins.find(c=>c.user_id!==ME.user.id);
     const side=(who,c)=>`<div class="goal-side"><b>${esc(who)}</b>
-      ${c?`<div class="progress" role="progressbar" aria-label="${esc(who)} progress" aria-valuenow="${c.progress}" aria-valuemin="0" aria-valuemax="100" style="margin:8px 0"><i style="width:${c.progress}%"></i></div>
-        <div class="muted">${c.progress}%${c.note?' · '+esc(c.note):''}</div>`
+      ${c?`<div class="progress" role="progressbar" aria-label="${esc(who)} progress" aria-valuenow="${Math.max(0,Math.min(100,Number(c.progress)||0))}" aria-valuemin="0" aria-valuemax="100" style="margin:8px 0"><i style="width:${Math.max(0,Math.min(100,Number(c.progress)||0))}%"></i></div>
+        <div class="muted">${Number(c.progress)||0}%${c.note?' · '+esc(c.note):''}</div>`
       :'<div class="muted">No check-in yet</div>'}</div>`;
     return `<div style="border-top:1px solid #e3cdb4;padding:12px 0">
     <span class="pill">${esc(g.category)}</span> <b>${esc(g.title)}</b> ${g.done?'✅':''}
@@ -306,7 +352,7 @@ async function goalsView(){ if(needPartner())return; const gen=GEN;
     ${g.done?'':`<form onsubmit="event.preventDefault();checkin(${g.id})">
     <div class="row"><div><label for="prog-${g.id}">My progress %</label>
     <input id="prog-${g.id}" type="number" required min="0" max="100" inputmode="numeric" placeholder="0–100"></div>
-    <div><label for="note-${g.id}">Note</label><input id="note-${g.id}" placeholder="Note"></div></div>
+    <div><label for="note-${g.id}">Note</label><input id="note-${g.id}" maxlength="500" placeholder="Note"></div></div>
     <button type="submit" class="small">Check in</button>
     <button type="button" class="small" onclick="doneGoal(${g.id})">Mark done 🎉</button>
     <button type="button" class="small" onclick="contribute('goal',${g.id})">Put money toward this goal ♥</button></form>`}</div>`; }).join('')||'<p>No goals yet. Start with a template below.</p>'}
@@ -316,17 +362,17 @@ async function goalsView(){ if(needPartner())return; const gen=GEN;
   <label for="tpl">Template</label><select id="tpl" onchange="useTpl()"><option value="">— custom —</option>
   ${META.goalTemplates.map((t,i)=>`<option value="${i}">${esc(t.category)}: ${esc(t.title)}</option>`).join('')}</select>
   <label for="gcat">Category</label><select id="gcat">${META.categories.map(c=>`<option>${esc(c)}</option>`).join('')}</select>
-  <label for="gtitle">Title</label><input id="gtitle" required autocapitalize="sentences">
-  <label for="gtarget">Target (optional)</label><input id="gtarget" placeholder="e.g. ₦500,000 by December">
+  <label for="gtitle">Title</label><input id="gtitle" required maxlength="200" autocapitalize="sentences">
+  <label for="gtarget">Target (optional)</label><input id="gtarget" maxlength="200" placeholder="e.g. ₦500,000 by December">
   <button type="submit">Add our goal</button></form></div>
   <div class="card"><h2>Weekly review</h2>
   <form onsubmit="event.preventDefault();weeklyReview()">
-  <label for="wr-g">Grateful for</label><input id="wr-g" autocapitalize="sentences">
-  <label for="wr-h">Hard this week</label><input id="wr-h" autocapitalize="sentences">
-  <label for="wr-ho">Hopeful about</label><input id="wr-ho" autocapitalize="sentences">
+  <label for="wr-g">Grateful for</label><input id="wr-g" maxlength="1000" autocapitalize="sentences">
+  <label for="wr-h">Hard this week</label><input id="wr-h" maxlength="1000" autocapitalize="sentences">
+  <label for="wr-ho">Hopeful about</label><input id="wr-ho" maxlength="1000" autocapitalize="sentences">
   <button type="submit">Save review</button></form>
   ${d.reviews.map(r=>`<p class="muted">${r.user_id===ME.user.id?'You':esc(partnerName())} · grateful: ${esc(r.grateful||'—')} · hard: ${esc(r.hard||'—')} · hopeful: ${esc(r.hopeful||'—')}</p>`).join('')}
-  </div>`; focusHeading(); }
+  </div>`; focusHeading(true); }
 window.useTpl=()=>{ const t=META.goalTemplates[$('#tpl').value]; if(t){ $('#gtitle').value=t.title; $('#gcat').value=t.category; } };
 window.addGoal=async()=>{ try{ await post('/api/goals',{category:$('#gcat').value,title:$('#gtitle').value,target:$('#gtarget').value}); render(); }catch(e){ toast(e.message); } };
 window.checkin=async id=>{ try{ await post(`/api/goals/${id}/checkin`,{progress:+$(`#prog-${id}`).value,note:$(`#note-${id}`).value}); render(); }catch(e){ toast(e.message); } };
@@ -343,24 +389,24 @@ async function datesView(){ if(needPartner())return; const gen=GEN;
   $('#app').innerHTML=header()+`<div class="card"><h2>Date jar 🫙</h2><p class="big" id="jarIdea" aria-live="polite">${esc(d.jar)}</p>
   <button type="button" class="small" id="jarBtn" onclick="shakeJar()">Shake the jar again</button></div>
   <div class="card"><h2>Planned dates</h2>
-  ${d.plans.map(pn=>{ const days=pn.when_at?Math.ceil((new Date(pn.when_at)-Date.now())/864e5):null;
+  ${d.plans.map(pn=>{
     return `<p><b>${esc(pn.title)}</b> ${pn.place?'· '+esc(pn.place):''}<br>
     <span class="muted">${pn.when_at?`Your time (${esc(ME.user.tz||'local')}): ${esc(tzFmt(pn.when_at,ME.user.tz))}<br>${esc(partnerName())}'s time (${esc(ME.partner.tz||'local')}): ${esc(tzFmt(pn.when_at,ME.partner.tz))}`:''}
-    ${days!=null?(days>=0?`· in ${days} day${days===1?'':'s'} ♥`:'· done ♥'):''}
-    ${pn.budget?`· budget ${esc(pn.currency)} ${(+pn.budget).toLocaleString()}`:''} ${esc(pn.note||'')}</span>
+    ${pn.when_at?dayLabel(pn.when_at):''}
+    ${pn.budget?`· budget ${esc(pn.currency)} ${(Number(pn.budget)||0).toLocaleString()}`:''} ${esc(pn.note||'')}</span>
     <br><button type="button" class="small" onclick="contribute('date',${pn.id})">Cover this date ♥</button>
     <button type="button" class="small" onclick="deleteDate(${pn.id})">Remove</button></p>`; }).join('')||'<p>Nothing planned. Fix that below.</p>'}
   </div>
   <div class="card"><h2>Plan a date</h2>
   <form onsubmit="event.preventDefault();addDate()">
-  <label for="dtitle">Title</label><input id="dtitle" required autocapitalize="sentences" placeholder="Suya & a film / video-call dinner">
-  <label for="dplace">Place</label><input id="dplace" autocapitalize="words" placeholder="Where — either city, or online">
+  <label for="dtitle">Title</label><input id="dtitle" required maxlength="200" autocapitalize="sentences" placeholder="Suya & a film / video-call dinner">
+  <label for="dplace">Place</label><input id="dplace" maxlength="200" autocapitalize="words" placeholder="Where — either city, or online">
   <label for="dwhen">When (your time — ${esc(ME.user.tz||'your time zone')})</label><input id="dwhen" type="datetime-local">
   <p class="muted">We show ${esc(partnerName())} the same moment in their time (${esc(ME.partner.tz||'their time zone')}).</p>
-  <div class="row"><div><label for="dbudget">Budget</label><input id="dbudget" type="number" min="0" inputmode="decimal"></div>
+  <div class="row"><div><label for="dbudget">Budget</label><input id="dbudget" type="number" min="0" step="any" inputmode="decimal"></div>
   <div><label for="dcurr">Currency</label><select id="dcurr">${curOptions(ME.user.currency||'NGN')}</select></div></div>
-  <label for="dnote">Note</label><input id="dnote" autocapitalize="sentences">
-  <button type="submit">Plan it ♥</button></form></div>`; focusHeading(); }
+  <label for="dnote">Note</label><input id="dnote" maxlength="500" autocapitalize="sentences">
+  <button type="submit">Plan it ♥</button></form></div>`; focusHeading(true); }
 window.shakeJar=async()=>{ const btn=$('#jarBtn'); if(btn)btn.disabled=true;
   const y=window.scrollY;
   try{ const d=await api('/api/dates'); const el=$('#jarIdea'); if(el)el.textContent=d.jar; }
@@ -387,24 +433,34 @@ async function lettersView(){ if(!ME.user)return; const gen=GEN;
   <p class="muted">They open it in any browser — no account needed. Their answers come back here.</p>
   <form onsubmit="event.preventDefault();makeLetter()">
   <label for="ltpl">Template</label><select id="ltpl">${Object.entries(META.letterTemplates).map(([k,t])=>`<option value="${k}">${esc(t.title)}</option>`).join('')}</select>
-  <label for="lbody">Your words (optional)</label><textarea id="lbody" rows="4" autocapitalize="sentences" placeholder="Write it like you mean it…"></textarea>
+  <label for="lbody">Your words (optional)</label><textarea id="lbody" rows="4" maxlength="5000" autocapitalize="sentences" placeholder="Write it like you mean it…"></textarea>
   <label for="lqs">Your own questions (optional, one per line — replaces template questions)</label>
-  <textarea id="lqs" rows="3" autocapitalize="sentences" placeholder="Puzzle-lite: What colour was the sky the day we met?"></textarea>
+  <textarea id="lqs" rows="3" maxlength="1800" autocapitalize="sentences" placeholder="Puzzle-lite: What colour was the sky the day we met?"></textarea>
   <button type="submit">Create letter &amp; link</button></form><div id="lout"></div></div>
   <div class="card"><h2>My letters &amp; answers</h2>
   ${d.letters.map(l=>`<div style="border-top:1px solid #e3cdb4;padding:12px 0"><b>${esc(l.title)}</b>
-    <div class="muted">Share: <a class="url" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${location.origin}${esc(l.link)}</a>
+    <div class="muted">Share: <a class="url" href="${esc(String(l.link||'').startsWith('/l/')?l.link:'#')}" target="_blank" rel="noopener noreferrer">${location.origin}${esc(l.link)}</a>
     <button type="button" class="small" data-link="${esc(l.link)}" onclick="copyText(location.origin+this.dataset.link,'Link copied — send it to your love 💌')">Copy link</button></div>
-    ${l.answers.map(a=>`<p><b>${esc(a.from_name||'Your love')} replied:</b><br>
+    <div>${l.closed_at?'<span class="muted">Closed — no new answers.</span>':`<button type="button" class="small" onclick="closeLetter(${l.id})">Close letter</button>`}
+    <button type="button" class="small" onclick="deleteLetter(${l.id})">Delete letter</button></div>
+    ${l.answers.map(a=>`<p><b>${esc(a.from_name||'Your love')} replied:</b> <button type="button" class="small" onclick="reportContent('letter_answer:${l.id}:${a.id}')">Report</button><br>
       ${a.answers.map(x=>`<span class="muted">${esc(x.q)}</span><br>“${esc(x.a)}”`).join('<br>')}</p>`).join('')||'<p class="muted">No answers yet.</p>'}
-    </div>`).join('')||'<p>No letters yet.</p>'}</div>`; focusHeading(); }
+    </div>`).join('')||'<p>No letters yet.</p>'}</div>`; focusHeading(true); }
+window.closeLetter=async id=>{ if(!confirm('Close this letter? No new answers can be added.'))return;
+  try{ await post(`/api/letters/${id}/close`,{}); render(); }catch(e){ toast(e.message); } };
+window.deleteLetter=async id=>{ if(!confirm('Delete this letter and its answers? The link stops working.'))return;
+  try{ await api(`/api/letters/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
+window.reportContent=async ref=>{ const details=prompt('Report this content — what is wrong with it?'); if(!details)return;
+  try{ await post('/api/safety/report',{target:'content',target_ref:ref,reason:'other',details});
+    toast('Report received. Thank you — we review within 24 hours.'); }catch(e){ toast(e.message); } };
 window.makeLetter=async()=>{ try{ const d=await post('/api/letters',{template:$('#ltpl').value,body:$('#lbody').value,
   questions:$('#lqs').value.split('\n').filter(Boolean)});
   window._lastLetterLink=location.origin+d.link;
+  if(TAB!=='letters'){ toast('Letter created 💌 — find it in Letters.'); return; }
   await lettersView(); // refresh the list so the new letter shows below too
-  const out=$('#lout'); if(out) out.innerHTML=`<p class="big">Your letter: <a class="url" href="${esc(d.link)}" target="_blank" rel="noopener noreferrer">${location.origin}${esc(d.link)}</a></p>
-  <button type="button" class="small" onclick="copyText(window._lastLetterLink,'Copied 💌')">Copy &amp; send on WhatsApp</button>`;
-  toast('Letter created 💌');
+  const out=$('#lout'); if(out) out.innerHTML=`<p class="big">Your letter: <a class="url" href="${esc(String(d.link||'').startsWith('/l/')?d.link:'#')}" target="_blank" rel="noopener noreferrer">${location.origin}${esc(d.link)}</a></p>
+  <button type="button" class="small" id="copyLetterBtn" onclick="copyText(window._lastLetterLink,'Copied 💌')">Copy &amp; send on WhatsApp</button>`;
+  toast('Letter created 💌'); $('#copyLetterBtn')?.focus({preventScroll:true});
   }catch(e){ toast(e.message); } };
 
 // ---------- Ludo ----------
@@ -423,7 +479,7 @@ async function ludoView(){ if(needPartner())return; const gen=GEN;
   if(!isGen(gen)||TAB!=='ludo')return;
   window._history=h; drawLudo(d.game);
   pollTimer=setInterval(async()=>{ if(TAB!=='ludo'||!isGen(gen))return clearInterval(pollTimer);
-    if(window._ludoBusy) return;
+    if(window._ludoBusy||document.hidden) return;
     try{ const nd=await api('/api/ludo/current');
       if(TAB!=='ludo'||!isGen(gen))return;
       if(JSON.stringify(nd.game)!==JSON.stringify(window._game)){
@@ -448,17 +504,39 @@ function historyHtml(){ const h=window._history; if(!h||!h.played) return '';
   ${h.memories?.length?`<h3>Saved memories 💌</h3>${h.memories.slice(0,5).map(mo=>
     `<p class="muted"><b>${esc(mo.title)}</b><br>${esc(mo.body||'')}</p>`).join('')}`:''}</div>`; }
 function drawLudo(g){ window._game=g;
-  // Preserve a half-typed romantic line (and focus) across poll redraws.
+  // Preserve a half-typed romantic line, focus, stake choices, the open
+  // fresh-game panel and scroll across poll redraws — a partner's move
+  // must never yank the controls out from under the person holding them.
   const oldTaunt=$('#taunt'); const tauntVal=oldTaunt?oldTaunt.value:'';
   const tauntFocus=document.activeElement===oldTaunt;
   const tauntSel=oldTaunt?[oldTaunt.selectionStart,oldTaunt.selectionEnd]:null;
-  const restoreTaunt=()=>{ const t=$('#taunt'); if(!t)return; t.value=tauntVal;
-    if(tauntFocus){ t.focus({preventScroll:true});
-      try{ t.setSelectionRange(tauntSel[0],tauntSel[1]); }catch{} } };
+  const ae=document.activeElement;
+  const keyOf=el=>[el.tagName,el.id||'',el.getAttribute('onclick')||'',
+    el.getAttribute('aria-label')||'',el.dataset?.cat||'',
+    el.textContent.trim().slice(0,40)].join('|');
+  const focusKey=ae&&ae!==document.body&&ae!==oldTaunt&&document.querySelector('#app')?.contains(ae)
+    ?keyOf(ae):null;
+  const stakeVals={}; document.querySelectorAll('#app select[id$="Stake"],#stake')
+    .forEach(sel=>stakeVals[sel.id]=sel.value);
+  const freshOpen=!!document.querySelector('#freshGame:not([hidden])');
+  const scrollY=window.scrollY;
+  const restoreTaunt=()=>{ const t=$('#taunt'); if(t){ t.value=tauntVal;
+      if(tauntFocus){ t.focus({preventScroll:true});
+        try{ t.setSelectionRange(tauntSel[0],tauntSel[1]); }catch{} } }
+    Object.entries(stakeVals).forEach(([id,v])=>{ const sel=document.getElementById(id);
+      if(sel&&[...sel.options].some(o=>o.value===v)) sel.value=v; });
+    if(freshOpen){ const fg=$('#freshGame'); if(fg) fg.hidden=false;
+      const btn=document.querySelector('[aria-controls="freshGame"]');
+      if(btn) btn.setAttribute('aria-expanded','true'); }
+    if(focusKey&&document.activeElement===document.body){
+      const el=[...document.querySelectorAll('#app button,#app select,#app input')]
+        .find(x=>keyOf(x)===focusKey);
+      if(el) el.focus({preventScroll:true}); }
+    if(Math.abs(window.scrollY-scrollY)>2) window.scrollTo(0,scrollY); };
   if(!g){ $('#app').innerHTML=header()+`<div class="card"><h2>Ludo, but romantic 🎲💌</h2>
     <p>Two phones, one board, real rules — and lines like “you captured my piece, but you already captured my heart.”</p>
     ${stakePicker('stake')}<button type="button" onclick="newGame('stake')">Start a game vs ${esc(partnerName())}</button></div>`+historyHtml();
-    focusHeading(); return; }
+    restoreTaunt(); focusHeading(); return; }
   const s=g.state, myTurn=s.turn===g.myPlayer&&s.winner===null;
   const cells={};
   s.pieces.forEach((ps,pl)=>ps.forEach((prog,i)=>{ const [r,c]=pieceCell(pl,prog,i);
@@ -504,7 +582,7 @@ function drawLudo(g){ window._game=g;
     <button type="button" class="small" onclick="saveGameMemory()">Save this night to Memories 💌</button></div>`:''}
   <div class="card"><h2>Ludo 🎲</h2>
   ${g.stake?`<p><span class="pill">Playing for: ${esc(g.stake)}</span></p>`:''}
-  <p>${s.winner!==null?'Game finished — saved to your library below.'
+  <p role="status" aria-live="polite">${s.winner!==null?'Game finished — saved to your library below.'
     :myTurn?(s.dice?`You rolled ${s.dice} — tap a glowing piece, my love.`:'Your turn — roll, fine thing!')
     :esc(partnerName())+"'s turn… (this page updates itself)"}
   <span class="muted">You are ${g.myPlayer===0?'red':'blue'}.</span></p>
@@ -518,13 +596,13 @@ function drawLudo(g){ window._game=g;
     <p class="muted">Starting fresh ends this game for both of you.</p>
     <button type="button" class="small" onclick="newGame('freshStake',true)">Start fresh game</button></div>`:''}
   <h3>Say it romantically 💌</h3>
-  <div class="row">${Object.keys(META.romanticLines).map(c=>
-    `<button type="button" class="small ${c===cat?'':'ghost-dark'}" aria-pressed="${c===cat}" onclick="window._lineCat='${c}';drawLudo(window._game)">${esc(c)}</button>`).join('')}</div>
+  <div class="row chips">${Object.keys(META.romanticLines).map(c=>
+    `<button type="button" class="small ${c===cat?'':'ghost-dark'}" aria-pressed="${c===cat}" data-cat="${esc(c)}" onclick="window._lineCat=this.dataset.cat;drawLudo(window._game)">${esc(c)}</button>`).join('')}</div>
   <div>${META.romanticLines[cat].map((line,i)=>
-    `<button type="button" class="small line-chip" onclick="sendLine('${cat}',${i})">“${esc(line)}”</button>`).join('')}</div>
+    `<button type="button" class="small line-chip" data-cat="${esc(cat)}" onclick="sendLine(this.dataset.cat,${i})">“${esc(line)}”</button>`).join('')}</div>
   <form class="row" onsubmit="event.preventDefault();sendTaunt()">
     <div><label for="taunt" class="sr-only">Write your own romantic line</label>
-    <input id="taunt" autocomplete="off" autocapitalize="sentences" placeholder="Or write your own line…"></div>
+    <input id="taunt" maxlength="200" autocomplete="off" autocapitalize="sentences" placeholder="Or write your own line…"></div>
     <button type="submit" class="small" style="flex:0 0 auto">Send</button></form>
   ${(g.messages||[]).slice(-8).map(t=>`<p class="muted">💌 ${esc(t.by)}: “${esc(t.text)}”</p>`).join('')}
   <div class="log" aria-label="Game log">${s.log.slice(-8).map(line=>{
@@ -569,8 +647,10 @@ async function careView(){ const gen=GEN;
   $('#app').innerHTML=header()+`<div class="card"><h2>My cycle 🌙</h2>
   <p class="muted">Private by default. You choose exactly what your partner sees — change it any time.
   ${esc(mine.estimateNote)}</p>
+  ${mine.settings.consent_at?'':`<label class="choice" for="careConsent"><input type="checkbox" id="careConsent">
+    I consent to Ayanfe storing my period dates (health data), private by default. I can withdraw and erase everything below at any time.</label>`}
   <form onsubmit="event.preventDefault();logCare()">
-  <label for="careDate">Period started</label><input id="careDate" type="date" required>
+  <label for="careDate">Period started</label><input id="careDate" type="date" required max="${new Date().toISOString().slice(0,10)}">
   <button type="submit">Log start</button></form>
   <p>${mine.logs.map(l=>`• ${esc(fmtDate(l.start_date))} <button type="button" class="small" onclick="deleteCareLog(${l.id})">delete</button>`).join('<br>')||'No logs yet.'}</p>
   ${mine.predictions.length?`<p>Next expected (estimate): <b>${mine.predictions.map(d=>esc(fmtDate(d))).join(' · ')}</b></p>`:''}
@@ -586,9 +666,12 @@ async function careView(){ const gen=GEN;
   <div class="row"><div><label for="cycleLen">Cycle length (days)</label><input id="cycleLen" type="number" required min="15" max="60" inputmode="numeric" value="${mine.settings.cycle_len}"></div>
   <div><label for="periodLen">Period length</label><input id="periodLen" type="number" required min="1" max="14" inputmode="numeric" value="${mine.settings.period_len}"></div></div>
   <button type="submit">Save sharing</button></form>
-  <p class="muted">Opting out hides everything from your partner straight away when you save. Your own logs stay here for you — delete any log above whenever you like.</p></div>${partnerHtml}`;
-  focusHeading(); }
-window.logCare=async()=>{ try{ await post('/api/care/log',{start_date:$('#careDate').value}); render(); }catch(e){ toast(e.message); } };
+  <p class="muted">Opting out hides everything from your partner straight away when you save. Your own logs stay here for you — delete any log above whenever you like.</p>
+  <button type="button" class="small" onclick="deleteAllCare()">Withdraw consent &amp; erase all Care data</button></div>${partnerHtml}`;
+  focusHeading(true); }
+window.logCare=async()=>{ try{ await post('/api/care/log',{start_date:$('#careDate').value,consent:$('#careConsent')?.checked===true}); render(); }catch(e){ toast(e.message); } };
+window.deleteAllCare=async()=>{ const c=prompt('Withdraw Care consent and erase ALL Care logs/settings? Type DELETE'); if(c!=='DELETE')return;
+  try{ await api('/api/care/all',{method:'DELETE',body:{confirm:'DELETE'}}); toast('Care data erased. Consent withdrawn.'); render(); }catch(e){ toast(e.message); } };
 window.deleteCareLog=async id=>{ if(!confirm('Delete this log?'))return;
   try{ await api(`/api/care/log/${id}`,{method:'DELETE',body:{}}); render(); }catch(e){ toast(e.message); } };
 window.saveCare=async()=>{ try{ await api('/api/care/settings',{method:'PATCH',body:{sharing:$('#hideCycle')?.checked?'private':$('#sharing').value,cycle_len:+$('#cycleLen').value,period_len:+$('#periodLen').value}});
@@ -597,13 +680,14 @@ window.saveCare=async()=>{ try{ await api('/api/care/settings',{method:'PATCH',b
 // ---------- Us / Premium / privacy ----------
 async function usView(){ const u=ME.user; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading us…');
-  const prem=ME.partner?await api('/api/premium').catch(()=>({gifts:[]})):{gifts:[]};
-  const safety=await api('/api/safety/blocks').catch(()=>({blocks:[]}));
+  const [prem,safety]=await Promise.all([
+    ME.partner?api('/api/premium').catch(()=>({gifts:[]})):Promise.resolve({gifts:[]}),
+    api('/api/safety/blocks').catch(()=>({blocks:[]}))]);
   if(!isGen(gen))return;
   const reveal=prem.gifts.find(g=>g.forMe&&g.status==='active'&&g.reveal==='surprise'&&!g.seen);
   const giftRows=prem.gifts.map(g=>`<p class="muted">${g.mine?(g.kind==='gift'?`You gifted ${esc(g.recipientName||partnerName())}`:'You paid for us')
       :`${esc(g.payerName||partnerName())} ${g.kind==='gift'?'gifted you Premium':'paid for you both'}`}
-    · ${g.plan} · ${esc(g.currency)} ${g.amount.toLocaleString()} · <b>${esc(g.status.replace('_',' '))}</b>
+    · ${esc(g.plan)} · ${esc(g.currency)} ${(Number(g.amount)||0).toLocaleString()} · <b>${esc(String(g.status||'').replace('_',' '))}</b>
     ${g.expiresAt?`· until ${new Date(g.expiresAt).toLocaleDateString()}`:''} · renewal: ${esc(g.renewal==='partner_pending'?'asking partner (only if they accept)':g.renewal)}
     ${g.kind==='gift'?` <span class="pill">${g.reveal==='surprise'?(g.seen?'💌 Surprise reveal opened':'💌 Surprise reveal — not opened yet'):'Quiet unlock'}</span>`:''}
     ${g.mine&&['pending_payment','active'].includes(g.status)?`<button type="button" class="small" onclick="cancelGift(${g.id})">${g.status==='pending_payment'?'Cancel':'Stop renewal'}</button>`:''}
@@ -616,13 +700,13 @@ async function usView(){ const u=ME.user; const gen=GEN;
     <button type="button" onclick="seenGift(${reveal.id})">Open our home ♥</button></div>`:''}
   <div class="card"><h2>Us</h2>
   <form onsubmit="event.preventDefault();saveProfile()">
-  <label for="pname">My name</label><input id="pname" required autocomplete="name" autocapitalize="words" value="${esc(u.name)}">
-  <label for="pspecial">What my love calls me (special name)</label><input id="pspecial" autocomplete="nickname" autocapitalize="words" value="${esc(u.special_name||'')}" placeholder="e.g. My Chosen One">
+  <label for="pname">My name</label><input id="pname" required maxlength="80" autocomplete="name" autocapitalize="words" value="${esc(u.name)}">
+  <label for="pspecial">What my love calls me (special name)</label><input id="pspecial" maxlength="60" autocomplete="nickname" autocapitalize="words" value="${esc(u.special_name||'')}" placeholder="e.g. My Chosen One">
   ${pickerHtml('prof',u)}
   <p class="muted">${u.city?`Your place: <b>${esc(u.city)}${u.state||u.region?', '+esc(u.state||u.region):''}, ${esc(u.country||'')}</b> · ${esc(u.tz)} · ${esc(u.currency)}${u.customLocation?' · manual (no kilometres until you pick country/state/city)':''}<br>`:''}
   Not listed, or moved? <button type="button" class="linklike" id="prof-manual-toggle" aria-expanded="false" aria-controls="prof-manual" onclick="toggleManual('prof')">Type your location manually</button></p>
   ${manualLocHtml('prof',u)}
-  <label for="pstart">Relationship start date</label><input id="pstart" type="date" value="${esc(ME.couple?.start_date||'')}">
+  <label for="pstart">Relationship start date</label><input id="pstart" type="date" max="${new Date().toISOString().slice(0,10)}" value="${esc(ME.couple?.start_date||'')}">
   <button type="submit">Save</button></form></div>`;
   const premiumHtml=ME.partner?`<div class="card"><h2>Ayanfe Premium <span class="gold">✦</span></h2>
   <p><b>₦1,000/month</b> or <b>₦10,000/year</b> — one pays, both unlock. Pay for you both, or gift it to ${esc(partnerName())}.</p>
@@ -688,7 +772,7 @@ async function usView(){ const u=ME.user; const gen=GEN;
   ${blockedRows}
   ${legalLinksHtml}</div>`;
   const privacyHtml=`<div class="card"><h2>Privacy</h2>
-  <p class="muted">City-level location only, no GPS tracking, care data private by default, nothing sold, no ads in your home.</p>
+  <p class="muted">City-level location only, no GPS tracking, care data private by default, nothing sold, no ads in your home. Place names from GeoNames (CC BY 4.0).</p>
   ${isNativeShell()
     ?`<button type="button" class="small" id="notifBtn" disabled>Notifications in the app — coming with launch setup 🔔</button>
       <p class="muted">Push inside the installed app switches on when our launch notification setup is live.
@@ -702,7 +786,7 @@ async function usView(){ const u=ME.user; const gen=GEN;
   if(ME.partner){ $('#app').innerHTML=header()+profileHtml+premiumHtml+safetyHtml+privacyHtml; }
   else { needPartner(); $('#app').innerHTML+='<div class="dark">'+profileHtml+safetyHtml+privacyHtml+'</div>'; }
   initPicker('prof',u); if(u.customLocation) toggleManual('prof');
-  syncGiftFields(); updateNotifBtn(); focusHeading(); }
+  syncGiftFields(); updateNotifBtn(); focusHeading(true); }
 window.syncGiftFields=()=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
   const el=$('#giftFields'); if(el) el.hidden=mode!=='gift';
   const box=$('#checkoutConfirm'); if(box) box.innerHTML=''; window._pendingCheckout=null; };
@@ -755,6 +839,8 @@ window.confirmCheckout=async()=>{ const c=window._pendingCheckout; if(!c||window
     if(box) box.innerHTML=`<div class="card confirm-card" role="alert"><h3>Not charged, my love</h3>
       <p>${esc(friendlyError(e.message))}</p>
       <p class="muted">Your choices above are kept just as you left them.</p></div>`;
+    box.querySelector('[role="alert"]')?.setAttribute('tabindex','-1');
+    box.querySelector('[role="alert"]')?.focus({preventScroll:true});
   } finally{ window._checkoutBusy=false;
     document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=false); } };
 window.cancelGift=async id=>{ try{ await post(`/api/premium/gifts/${id}/cancel`);
@@ -801,6 +887,29 @@ window.enableNotifications=async()=>{ try{
   updateNotifBtn();
   }catch(e){ toast(e.message); updateNotifBtn(); } };
 
+// Double-tap guard: a second tap/Enter while a request is in flight joins
+// the first instead of creating a duplicate goal/date/letter/report/invite.
+// The tapped button disables meanwhile so the state is visible too.
+const _inFlight={};
+function once(key,fn){ return (...args)=>{ const k=key+':'+(args[0]??'');
+  if(_inFlight[k]) return _inFlight[k];
+  const btn=document.activeElement&&document.activeElement.tagName==='BUTTON'
+    ?document.activeElement:null;
+  if(btn) btn.disabled=true;
+  _inFlight[k]=(async()=>{ try{ return await fn(...args); }
+    finally{ delete _inFlight[k];
+      if(btn&&document.body.contains(btn)) btn.disabled=false; } })();
+  return _inFlight[k]; }; }
+['doAuth','doReset','forgotPassword','makeInvite','shareInvite','acceptInvite',
+ 'answerToday','addGoal','checkin','doneGoal','weeklyReview','addDate','deleteDate',
+ 'contribute','makeLetter','closeLetter','deleteLetter','reportContent','logCare','deleteCareLog','deleteAllCare','saveCare','saveProfile',
+ 'cancelGift','seenGift','takeOverRenewal','unlink','submitReport','blockPartner',
+ 'unblockPartner','deleteAccount','logout','enableNotifications','saveGameMemory',
+ 'shakeJar'].forEach(n=>{ if(typeof window[n]==='function'){
+   const f=window[n]; window[n]=once(n,(...a)=>f(...a)); } });
+
 boot().catch(e=>{ $('#app').innerHTML=`<div class="card" role="alert"><h1>Ayanfe</h1>
   <p>Could not load Ayanfe. ${esc(friendlyError(e.message))}</p>
-  <button type="button" onclick="location.reload()">Try again</button></div>`; });
+  <button type="button" onclick="location.reload()">Try again</button></div>`;
+  try{ window.AyanfeNative&&window.AyanfeNative.onBootError
+    &&window.AyanfeNative.onBootError(friendlyError(e.message)); }catch{} });
