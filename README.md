@@ -15,7 +15,7 @@ Requires Node ≥ 22 (uses built-in `node:sqlite` — **zero dependencies, no
 cd ~/workspace/ayanfe-couples-app/app
 npm run seed     # demo couple: Tunde (Lagos) + Amara (Toronto)
 npm start        # http://localhost:4173
-npm test         # 40 tests: Ludo + HTTP couple flow + gift webhook + location + full functional audit
+npm test         # 49 tests: Ludo + HTTP couple flow + gift webhook + location + audit + round-2 regressions
 ```
 
 **Demo logins (local only):**
@@ -29,30 +29,34 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 
 ## What's built and working
 
-- **Auth** — register/login, scrypt-hashed passwords, httpOnly session cookies
-  (hashed at rest, 30 days), CSRF double-submit on every mutation, login rate
-  limit (10 attempts / 15 min per IP+email), SameSite=Lax, Secure cookies in
-  production mode.
+- **Auth** — register/login (18+ confirmation must be exactly `true`),
+  scrypt-hashed passwords, httpOnly session cookies (hashed at rest, 30 days),
+  CSRF double-submit on every mutation, login/register rate limits, dummy-hash
+  timing for unknown emails, SameSite=Lax, Secure cookies + HSTS in
+  production, API responses `Cache-Control: no-store`.
 - **Couple connect** — invite code (one partner only, enforced both ways),
   special names, relationship start date → days together, each partner's
   city/state/country/timezone from the location picker below, dual clock,
   haversine distance ("8,932 km apart. Still us." for Lagos–Toronto).
-- **Today** — daily question from a seeded bank of **64** specific questions,
-  chosen deterministically per couple per day (in the user's timezone); both
-  must answer before either sees the other's answer; streak counts consecutive
-  both-answered days.
+- **Today** — daily question from a bank of **64** specific questions, dealt
+  as a seeded permutation cycle per couple (no repeats until the bank is
+  exhausted, then a fresh cycle); both must answer before either sees the
+  other's answer, and answers seal once both are in; streak counts
+  consecutive both-answered days.
 - **Goals** — all 10 categories (devotion optional, finance, career, health,
   home, family, communication, learning, travel, wedding prep), 14 templates,
   both-partner progress check-ins, mark done, weekly review
-  (grateful / hard / hopeful). Free tier: 3 active goals; Premium gate returns
+  (grateful / hard / hopeful, one per week per couple). Free tier: 3 active goals; Premium gate returns
   an honest 402 beyond that.
 - **Dates** — plan a date (place, when, budget + currency, countdown in days),
   date-jar ideas (15, long-distance friendly).
 - **Letters (viral loop)** — 5 templates (I miss you / I'm sorry / Happy
   birthday / Will you be mine? / Just because) + your own words + custom
   questions. Public wax-seal page at `/l/:slug` opens **without an account**,
-  answers post back, creator sees them in the Letters tab. OpenGraph tags for
-  WhatsApp previews. Copy-link button included.
+  answers post back (capped per letter), creator sees them in the Letters
+  tab and can close (`POST /api/letters/:id/close`, link returns 410) or
+  delete (`DELETE /api/letters/:id`) a letter. OpenGraph tags for WhatsApp
+  previews. Copy-link button included.
 - **Ludo, romantic** — real rules, server-authoritative, dice rolled on the
   server: 2 players × 4 pieces, 6 to leave base, capture to base, safe squares
   (starts + stars), home column, exact roll to finish, extra turn on
@@ -63,7 +67,9 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   plus free text; generic taunt chat removed), **romantic stakes** chosen
   before play ("winner chooses our next date"), **game library** (finished
   games saved with winner/score/stake/captures, win counts, win streaks, best
-  moments), **rematch** (ask → partner accepts, loser goes first), winner
+  moments), **rematch** (ask → partner accepts, loser goes first; no new
+  game mid-game, and after a finish the rematch flow is the only way back
+  in), winner
   celebration letter with floating hearts, and **save to Memories**
   (`memories` table, `/api/memories`).
 - **Care** — log period start, cycle/period length, next-3 predictions
@@ -73,20 +79,29 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 - **Premium + pay for your partner** — ₦1,000/month, ₦10,000/year, "one pays,
   both unlock" (premium state is couple-wide). Checkout offers **Pay for us**
   or **Gift Premium to [partner's special name]** with gift message, surprise
-  letter reveal (hidden from the recipient until payment activates it) or
-  quiet unlock, exact expiry, and renewal owner (payer / none / partner only
-  if the partner personally accepts takeover — payer cannot assign it, partner
-  is never charged for a gift). Cancel: pending cancels now, active runs to
-  expiry with renewal stopped. **Squad is stubbed cleanly**: checkout saves a
-  `pending_payment` gift and returns `501 not configured` until
-  `SQUAD_SECRET_KEY` exists — nothing charged, no fake Premium. The webhook
-  verifies the HMAC signature and, on a verified success event naming a
-  pending gift, activates it for both partners (payload shape to re-verify in
-  Squad sandbox). Store builds must use Play Billing / Apple IAP in-app;
+  letter reveal (hidden from the recipient — existence included — until
+  payment activates it; quiet pending gifts hide their message too) or quiet
+  unlock, exact expiry, and renewal owner (payer / none / partner only if
+  the partner personally accepts takeover on an active gift — payer cannot
+  assign it, partner is never charged for a gift, pay-for-us renewal stays
+  with the payer). Cancel: pending cancels now, active runs to expiry with
+  renewal stopped. **Premium belongs to the payer**: partner coverage comes
+  from the active gift tied to the current couple, so on unlink/delete the
+  payer keeps solo Premium, the ex loses it, and a new partner never
+  inherits an ex's payment; renewals stack, never downgrade. **Squad is
+  stubbed cleanly**: checkout saves a `pending_payment` gift and returns
+  `501 not configured` until `SQUAD_SECRET_KEY` exists — nothing charged, no
+  fake Premium. The webhook verifies HMAC over the **raw body** and only
+  activates on an exact success event with the exact kobo amount, NGN
+  currency, matching metadata (when present) and a fresh provider
+  reference; dissolved couples never activate (payload shape to re-verify
+  in Squad sandbox). Store builds must use Play Billing / Apple IAP in-app;
   gift checkout is web/Squad inside store rules.
-- **Cover this date / goal money** — pledge an amount toward a planned date or
-  shared goal (`POST /api/contributions`). Honest tracking only: Ayanfe holds
-  no money in v1, the pledge is recorded and partners settle directly.
+- **Cover this date / goal money** — pledge an amount (≥1, in the date's
+  currency) toward a planned date or shared goal (`POST /api/contributions`);
+  only the payer can mark it settled, and settled cannot revert. Honest
+  tracking only: Ayanfe holds no money in v1, the pledge is recorded and
+  partners settle directly.
 - **Location picker (country → state/region → city)** — signup and profile
   pick country first, then state/region, then city, search-as-you-type over
   an embedded dataset: **252 countries/territories, 3,803 states/regions,
@@ -100,7 +115,8 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   `/api/geo/states?country=NG&q=`, `/api/geo/cities?country=NG&state=Oyo&q=`,
   `/api/geo/search?q=`, `/api/geo/meta` (public, cacheable). Signup/profile
   accept `{geoId}` or `{countryCode, state, city}`; unknown/ambiguous places
-  are rejected, client-supplied coordinates are ignored.
+  are rejected, client-supplied coordinates are ignored, and a picked place
+  owns its time zone/currency (client overrides are ignored).
 - **Manual location (fallback)** — anywhere not listed: free-text city,
   optional state/region, country, IANA time zone and currency (validated
   server-side). Dual clocks/dates/budgets use it; distance km shows only
@@ -109,8 +125,11 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 - **PWA** — manifest, icon, service worker caching only the app shell (API and
   letters always hit the network), mobile-first plum/burgundy + cream + gold,
   Cormorant Garamond + Outfit.
-- **Privacy** — export my data (JSON download), delete account, unlink partner
-  (typed confirmations), city-level location only, no GPS.
+- **Privacy** — export my data (JSON download; gifts redacted through the
+  same view as the Premium tab, partner-shared check-ins/reviews/pledges
+  included, no raw push endpoints), delete account, unlink partner (typed
+  confirmations; outstanding invites and pending couple payments die with
+  the couple), city-level location only, no GPS.
 
 ## Honestly stubbed / not yet
 
@@ -123,7 +142,10 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   `DATABASE_URL` is set while still on SQLite.
 - **Email (password reset)**: flow is live — `POST /api/password/forgot`
   (generic response, no enumeration, rate-limited) creates a hashed,
-  1-hour, single-use token; `POST /api/password/reset` sets the new
+  1-hour, single-use token — repeat requests never invalidate a live token,
+  and links are built only from `APP_ORIGIN` (never Host/forwarded headers;
+  unset/invalid `APP_ORIGIN` = nothing sent, logged). `POST
+  /api/password/reset` sets the new
   password and kills all sessions; UI has Forgot password + `/?reset=`
   landing. Sending needs a provider: set `EMAIL_PROVIDER=resend|brevo`
   + key + `EMAIL_FROM` (verified domain) — until then nothing is sent
@@ -152,10 +174,11 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 | `DB_FILE` | SQLite file path (overrides `DATA_DIR`) | `$DATA_DIR/ayanfe.db` |
 | `SEED_DEMO` | `1` = seed demo couple on first boot (testing only) | — |
 | `DATABASE_URL` | Postgres (production swap, see above) | — |
-| `NODE_ENV` | `production` → Secure cookies | — |
+| `NODE_ENV` | `production` → Secure cookies + HSTS | — |
+| `TRUST_PROXY` | `1` = trust `x-forwarded-for`/`-proto` for IP/cookies (only behind your own proxy) | — |
 | `SQUAD_SECRET_KEY` | Squad checkout (stub until set) | — |
 | `SQUAD_WEBHOOK_SECRET` | Squad webhook HMAC | — |
-| `APP_ORIGIN` | Base URL for password-reset links | request host |
+| `APP_ORIGIN` | **Required** https origin for password-reset links (http only for localhost); unset = reset mail not sent | — |
 | `EMAIL_PROVIDER` | `resend` or `brevo` (password-reset mail) | — |
 | `RESEND_API_KEY` / `BREVO_API_KEY` | Email provider key | — |
 | `EMAIL_FROM` | Verified sender address | — |
@@ -220,16 +243,18 @@ test/              ludo + api (full HTTP flow) + gift-webhook + games + location
                    + audit (full functional audit, see ../launch/FUNCTIONAL-AUDIT.md)
 ```
 
-## Test results (21 Dec 2026, this machine, after functional audit)
+## Test results (22 Dec 2026, after round-2 audit fixes)
 
 ```
-ℹ tests 40 · pass 40 · fail 0
+ℹ tests 49 · pass 49 · fail 0
 ```
-(10 original + 5 location picker + 25 audit: auth/CSRF/rate-limit, connect/
-unlink data deletion, cross-time-zone daily reveal, all 10 goal categories +
-402 gate, dates CRUD, letters + XSS, full Ludo game to finish over HTTP,
-Care privacy at every level, gift visibility/renewal consent, webhook
-signature/amount/replay, contributions, export/delete, password reset, push.)
+(40 before + 9 round-2 regression tests in `test/audit.test.js`: reset-link
+host poisoning/token invalidation, webhook raw-body/exact-success/kobo/
+metadata/unique-ref, premium payer-ownership across unlink/delete/new
+partner, gift seen/renewal status + export redaction, invite revocation +
+oracle counting, letter close/delete/caps, Ludo rematch-only flow, sealed
+daily answers, contribution/care/goal/review rules, push SSRF + creation
+caps, geo limits, no-store/HSTS, picker tz/currency ownership.)
 
 Also verified live by curl: seed → login → `/api/me` (Lagos–Toronto,
 8,926 km, 1,041 days together) → today's question → letter created, public

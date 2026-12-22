@@ -30,17 +30,26 @@ function checkPass(p,stored){ if(typeof p!=='string'||typeof stored!=='string') 
   const [salt,h]=stored.split(':'); if(!salt||!h) return false;
   try{ return crypto.timingSafeEqual(Buffer.from(h,'hex'), crypto.scryptSync(p,salt,64)); }
   catch{ return false; } }
+const DUMMY_HASH=hashPass(crypto.randomBytes(24).toString('hex')); // login timing: unknown email costs a scrypt too
 const SEC_HEADERS={'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
   'X-Frame-Options':'DENY'};
+const trustProxy=()=>process.env.TRUST_PROXY==='1'||process.env.TRUST_PROXY==='true';
+function clientIp(req){ if(trustProxy()){ const xff=String(req.headers['x-forwarded-for']||'').split(',')[0].trim();
+    if(xff) return xff; } return req.socket?.remoteAddress||''; }
+const isProd=()=>process.env.NODE_ENV==='production';
+function secHeaders(){ return isProd()?{...SEC_HEADERS,'Strict-Transport-Security':'max-age=31536000; includeSubDomains'}:SEC_HEADERS; }
 function json(res,code,obj,headers={}){ const b=JSON.stringify(obj);
-  res.writeHead(code,{'Content-Type':'application/json',...SEC_HEADERS,...headers}); res.end(b); }
-function readBody(req){ return new Promise((resolve,reject)=>{ let d='',tooLarge=false;
+  res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store',...secHeaders(),...headers}); res.end(b); }
+const isInt=v=>typeof v==='number'&&Number.isInteger(v);
+const envInt=(name,dflt)=>{ const n=parseInt(process.env[name],10); return Number.isInteger(n)&&n>0?n:dflt; };
+function readBodyRaw(req){ return new Promise((resolve,reject)=>{ let d='',tooLarge=false;
   req.on('data',c=>{ d+=c; if(d.length>1e6){ tooLarge=true; d=''; } });
   req.on('end',()=>{ if(tooLarge) return reject(new Error('too large'));
-    if(!d) return resolve({});
+    if(!d) return resolve({body:{},raw:''});
     if((req.headers['content-type']||'').includes('application/x-www-form-urlencoded'))
-      return resolve(Object.fromEntries(new URLSearchParams(d)));
-    try{ resolve(JSON.parse(d)); }catch{ reject(new Error('bad json')); } }); }); }
+      return resolve({body:Object.fromEntries(new URLSearchParams(d)),raw:d});
+    try{ resolve({body:JSON.parse(d),raw:d}); }catch{ reject(new Error('bad json')); } }); }); }
+async function readBody(req){ return (await readBodyRaw(req)).body; }
 function cookies(req){ return Object.fromEntries((req.headers.cookie||'').split(';').map(s=>s.trim().split(/=(.*)/s).slice(0,2)).filter(x=>x[0])); }
 function sessionUser(req){ const t=cookies(req).ay_session; if(!t) return null;
   const s=db.prepare('SELECT * FROM sessions WHERE token_hash=? AND expires>?').get(sha(t),new Date().toISOString());
@@ -50,16 +59,22 @@ function sessionUser(req){ const t=cookies(req).ay_session; if(!t) return null;
 function startSession(res,userId,req){ const t=rand(32), csrf=rand(24);
   const exp=new Date(Date.now()+30*864e5).toISOString();
   db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(sha(t),userId,csrf,exp);
-  const secure = (process.env.NODE_ENV==='production' || req?.headers['x-forwarded-proto']==='https') ? '; Secure' : '';
+  const secure = (isProd() || (trustProxy()&&req?.headers['x-forwarded-proto']==='https')) ? '; Secure' : '';
   res.setHeader('Set-Cookie',[
     `ay_session=${t}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${30*86400}${secure}`,
     `ay_csrf=${csrf}; Path=/; SameSite=Lax; Max-Age=${30*86400}${secure}`]); }
 const PLANS={monthly:{id:'monthly',label:'Premium monthly',amount:1000,currency:'NGN',per:'month',days:30},
   yearly:{id:'yearly',label:'Premium yearly',amount:10000,currency:'NGN',per:'year',days:365}};
+// Premium source tracking: premium_until belongs to the PAYER only. A partner
+// is covered only by an ACTIVE gift row tied to the CURRENT couple — so on
+// unlink the payer keeps solo Premium, the ex loses couple Premium, and a
+// new partner never inherits an ex's payment (old gifts have couple_id NULL
+// after dissolve and only ever benefit their payer).
 function premiumUntilFor(u){ if(!u) return null; let until=u.premium_until||null;
-  const partner=u.couple_id?db.prepare('SELECT premium_until FROM users WHERE couple_id=? AND id<>?').get(u.couple_id,u.id):null;
-  if(partner?.premium_until&&(!until||partner.premium_until>until)) until=partner.premium_until;
-  if(u.couple_id){ const g=db.prepare("SELECT MAX(expires_at) e FROM premium_gifts WHERE couple_id=? AND status='active'").get(u.couple_id);
+  const now=new Date().toISOString();
+  const own=db.prepare("SELECT MAX(expires_at) e FROM premium_gifts WHERE payer_id=? AND status='active' AND expires_at>?").get(u.id,now);
+  if(own?.e&&(!until||own.e>until)) until=own.e;
+  if(u.couple_id){ const g=db.prepare("SELECT MAX(expires_at) e FROM premium_gifts WHERE couple_id=? AND status='active' AND expires_at>?").get(u.couple_id,now);
     if(g?.e&&(!until||g.e>until)) until=g.e; }
   return until; }
 const pubUser = u => { if(!u) return null; const until=premiumUntilFor(u);
@@ -117,12 +132,18 @@ function parseLocation(body,fallback={}){
   else return {error:'Pick your country first, then your state and city — or type your location manually.'};
   if(resolved.error) return {error:resolved.error};
   const c=resolved.city;
-  const tz=body.tz||c.tz;
-  const currency=String(body.currency||c.currency||fallback.currency||'NGN').toUpperCase();
+  // Picker place owns tz/currency — client overrides are ignored so a Lagos
+  // pick can never claim Toronto time or CAD prices. Manual entry (above)
+  // is the only path where the user supplies tz/currency.
+  const tz=c.tz;
+  const currency=String(c.currency||'NGN').toUpperCase();
   if(!validTz(tz)) return {error:'Pick a valid time zone (like Africa/Lagos or America/Toronto).'};
   if(!validCurrency(currency)) return {error:'Pick a valid currency code (like NGN, GBP or USD).'};
   return {city:c.city,country:c.country,countryCode:c.countryCode,region:c.state,state:c.state,
     tz,currency,lat:c.lat,lon:c.lon,geoId:c.id,source:'picker',custom:false}; }
+const blockedPair=(a,b)=>!!db.prepare(
+  'SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)')
+  .get(a,b,b,a);
 function partnerOf(u){ if(!u||!u.couple_id) return null;
   return db.prepare('SELECT * FROM users WHERE couple_id=? AND id<>?').get(u.couple_id,u.id)||null; }
 function dayInTz(tz){ try{ return new Intl.DateTimeFormat('en-CA',{timeZone:tz||'UTC'}).format(new Date()); }
@@ -133,15 +154,29 @@ function dayInTz(tz){ try{ return new Intl.DateTimeFormat('en-CA',{timeZone:tz||
 // differ). Local clocks still show each partner's own time.
 const coupleDay=()=>new Date().toISOString().slice(0,10);
 const loginAttempts = new Map();
-function rateLimited(key,limit=10,windowMs=15*60e3){ const now=Date.now();
+let lastPrune=0;
+function pruneAttempts(now=Date.now()){ if(now-lastPrune<60e3&&loginAttempts.size<10000) return;
+  lastPrune=now;
+  for(const [k,arr] of loginAttempts){ const live=arr.filter(t=>now-t<3600e3);
+    if(live.length) loginAttempts.set(k,live); else loginAttempts.delete(k); }
+  // hard cap: drop oldest-inserted keys so the map itself cannot be the DoS
+  while(loginAttempts.size>20000) loginAttempts.delete(loginAttempts.keys().next().value); }
+function rateLimited(key,limit=10,windowMs=15*60e3){ const now=Date.now(); pruneAttempts(now);
   const arr=(loginAttempts.get(key)||[]).filter(t=>now-t<windowMs);
-  loginAttempts.set(key,arr); return arr.length>=limit; }
-function noteAttempt(key){ (loginAttempts.get(key)||loginAttempts.set(key,[]).get(key)).push(Date.now()); }
+  if(arr.length) loginAttempts.set(key,arr); else loginAttempts.delete(key);
+  return arr.length>=limit; }
+function noteAttempt(key){ pruneAttempts();
+  (loginAttempts.get(key)||loginAttempts.set(key,[]).get(key)).push(Date.now()); }
 // Unlink/delete: shared couple data is deleted with the couple record (as the
 // UI promises). Financial records (gifts/contributions) keep their payer but
 // lose the couple link. Without this, SQLite rowid reuse could surface a
 // previous couple's goals/dates/answers to a brand-new couple.
 function dissolveCouple(coupleId){ if(!coupleId) return;
+  const memberIds=db.prepare('SELECT id FROM users WHERE couple_id=?').all(coupleId).map(u=>u.id);
+  for(const uid of memberIds) db.prepare('DELETE FROM invites WHERE from_user=? AND used_by IS NULL').run(uid);
+  // Pending couple payments die with the couple; active gifts keep payer-only
+  // benefit via payer_id once couple_id is nulled below.
+  db.prepare("UPDATE premium_gifts SET status='cancelled',renewal='none' WHERE couple_id=? AND status='pending_payment'").run(coupleId);
   const goalIds=db.prepare('SELECT id FROM goals WHERE couple_id=?').all(coupleId).map(g=>g.id);
   for(const gid of goalIds) db.prepare('DELETE FROM goal_checkins WHERE goal_id=?').run(gid);
   for(const t of ['goals','weekly_reviews','date_plans','daily_answers','ludo_games','memories'])
@@ -151,39 +186,145 @@ function dissolveCouple(coupleId){ if(!coupleId) return;
   db.prepare('UPDATE users SET couple_id=NULL WHERE couple_id=?').run(coupleId);
   db.prepare('DELETE FROM couples WHERE id=?').run(coupleId); }
 
+function validStartDate(v){ if(v==null||v==='') return {value:null};
+  if(typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(v)) return {error:'Pick a real start date (YYYY-MM-DD).'};
+  const d=new Date(v+'T12:00:00Z');
+  if(isNaN(d)||d.toISOString().slice(0,10)!==v) return {error:'Pick a real start date.'};
+  if(v>new Date().toISOString().slice(0,10)) return {error:'Your start date cannot be in the future.'};
+  if(v<'1900-01-01') return {error:'Pick a real start date.'};
+  return {value:v}; }
+// Reset links are built ONLY from APP_ORIGIN — never Host / x-forwarded-*
+// (host-header poisoning would mail victims attacker-domain links).
+function appOrigin(){ const raw=process.env.APP_ORIGIN; if(!raw) return null;
+  try{ const u=new URL(raw);
+    if(u.username||u.password) return null;
+    if(u.protocol==='https:') return u.origin;
+    if(u.protocol==='http:'&&['localhost','127.0.0.1','::1'].includes(u.hostname)) return u.origin;
+    return null; }catch{ return null; } }
+
 // ---------- letter public page (viral loop, no account needed) ----------
-function letterPage(letter, done=false){
-  const qs=JSON.parse(letter.questions);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(letter.title)} — Ayanfe</title>
-<meta property="og:title" content="${esc(letter.title)} 💌"><meta property="og:description" content="Someone chose you. Open your letter.">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
-<style>body{margin:0;background:#2b0f1c;color:#f7ead9;font-family:Outfit,sans-serif;min-height:100vh}
+const LETTER_CSS=`body{margin:0;background:#2b0f1c;color:#f7ead9;font-family:Outfit,system-ui,sans-serif;min-height:100vh}
 .wrap{max-width:560px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff8ec;color:#3d1428;border-radius:22px;padding:34px 26px;box-shadow:0 24px 60px #0008;position:relative}
 .seal{width:74px;height:74px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#a63d5e,#6d1f3c 70%);color:#f3d9a4;display:grid;place-items:center;font-family:'Cormorant Garamond',serif;font-size:34px;margin:-64px auto 14px;border:3px solid #d9a441;box-shadow:0 8px 20px #0006}
 h1{font-family:'Cormorant Garamond',serif;font-size:40px;margin:.1em 0;text-align:center}
 .intro{text-align:center;font-style:italic;font-family:'Cormorant Garamond',serif;font-size:21px;color:#7a4059}
 .body{white-space:pre-wrap;line-height:1.65}label{display:block;font-weight:600;margin:20px 0 6px}
-textarea,input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #e3cdb4;border-radius:12px;font:inherit;background:#fff}
-button{width:100%;margin-top:24px;padding:15px;border:0;border-radius:999px;background:#6d1f3c;color:#f7ead9;font:600 17px Outfit;cursor:pointer}
-.foot{text-align:center;opacity:.75;font-size:13px;margin-top:22px}.gold{color:#d9a441}</style></head>
-<body><div class="wrap"><div style="height:44px"></div><div class="card"><div class="seal">À</div>
-<h1>${esc(letter.title)}</h1><p class="intro">${esc(letter.intro||'')}</p>
-${letter.body?`<p class="body">${esc(letter.body)}</p>`:''}
-${done?`<p class="intro">Sealed and sent back with love. 💌<br>They will see your answers inside Ayanfe.</p>`
-:`<form method="post" action="/l/${esc(letter.slug)}/answer">
-<label>Your name</label><input name="from_name" maxlength="60" placeholder="So they know it's you">
-${qs.map((q,i)=>`<label>${esc(q)}</label><textarea name="a${i}" rows="3" maxlength="2000" required></textarea>`).join('')}
-<button>Seal it &amp; send it back 💌</button></form>`}
+textarea,input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #e3cdb4;border-radius:12px;font:inherit;background:#fff;color:#3d1428}
+button,.cta{display:block;width:100%;box-sizing:border-box;text-align:center;text-decoration:none;margin-top:24px;padding:15px;border:0;border-radius:999px;background:#6d1f3c;color:#f7ead9;font:600 17px Outfit,system-ui,sans-serif;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}
+.foot{text-align:center;opacity:.75;font-size:13px;margin-top:22px}.gold{color:#d9a441}
+.hint{text-align:center;opacity:.75;font-size:14px}`;
+function letterShell(title,inner,ogDesc){
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>${esc(title)} — Ayanfe</title>
+<meta name="description" content="${esc(ogDesc||'Someone chose you. Open your letter.')}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Ayanfe">
+<meta property="og:title" content="${esc(title)} 💌">
+<meta property="og:description" content="${esc(ogDesc||'Someone chose you. Open your letter.')}">
+<meta property="og:image" content="/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${esc(title)} 💌">
+<meta name="twitter:description" content="${esc(ogDesc||'Someone chose you. Open your letter.')}">
+<meta name="twitter:image" content="/og-image.png">
+<meta name="theme-color" content="#2b0f1c">
+<link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
+<style>${LETTER_CSS}</style></head>
+<body><div class="wrap"><div style="height:44px"></div><div class="card"><div class="seal" aria-hidden="true">À</div>
+${inner}
 </div><p class="foot">Made with <span class="gold">Ayanfe</span> — for the one you chose.</p></div></body></html>`;
+}
+function letterPage(letter, done=false){
+  const qs=JSON.parse(letter.questions);
+  const inner=`<h1>${esc(letter.title)}</h1><p class="intro">${esc(letter.intro||'')}</p>
+${letter.body?`<p class="body">${esc(letter.body)}</p>`:''}
+${done?`<p class="intro">Sealed and sent back with love. 💌<br>They will see your answers inside Ayanfe.</p>
+<a class="cta" href="/">Open Ayanfe — make a home for two ♥</a>
+<p class="hint">A private home for two: a daily question, shared goals, dates, letters and romantic Ludo.</p>`
+:`<form method="post" action="/l/${esc(letter.slug)}/answer" id="letterForm">
+<label for="from_name">Your name</label><input id="from_name" name="from_name" maxlength="60" autocomplete="name" placeholder="So they know it's you">
+<p class="hint">Answer as many as you like — at least one. The rest can stay blank.</p>
+${qs.map((q,i)=>`<label for="a${i}">${esc(q)}</label><textarea id="a${i}" name="a${i}" rows="3" maxlength="2000"></textarea>`).join('')}
+<button type="submit" id="letterSubmit">Seal it &amp; send it back 💌</button></form>
+<script>document.getElementById('letterForm').addEventListener('submit',function(e){
+  var b=document.getElementById('letterSubmit');
+  if(b.disabled){e.preventDefault();return;}
+  var any=false;document.querySelectorAll('textarea').forEach(function(t){if(t.value.trim())any=true;});
+  if(!any){e.preventDefault();alert('Write at least one answer before sealing it 💌');return;}
+  b.disabled=true;b.textContent='Sealing it with love…';});</script>`}`;
+  return letterShell(letter.title,inner);
+}
+function letterError(title,message){
+  return letterShell(title,`<h1>${esc(title)}</h1><p class="intro">${esc(message)}</p>
+<a class="cta" href="/">Open Ayanfe ♥</a>`,message);
+}
+
+// ---------- privacy / terms pages ----------
+// Source of truth is launch/PRIVACY-POLICY.md + launch/TERMS.md; byte-identical
+// copies ship in app/legal/ so the deploy tarball / Docker image can serve
+// them without the launch folder. Bracketed placeholders ([legal company
+// name], [ayanfe.app], [support@ayanfe.app]) stay visible until launch fills
+// them — never invented here. The internal "Publication note" box is not
+// rendered.
+function legalMarkdown(file){
+  for(const dir of [path.join(__dirname,'legal'),path.join(__dirname,'..','launch')]){
+    try{ return fs.readFileSync(path.join(dir,file),'utf8'); }catch{} }
+  return null;
+}
+function renderMarkdown(md){
+  const inline=t=>esc(t)
+    .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+    .replace(/`([^`]+)`/g,'<code>$1</code>');
+  const out=[]; let list=false;
+  const closeList=()=>{ if(list){ out.push('</ul>'); list=false; } };
+  for(const raw of md.split(/\r?\n/)){
+    const line=raw.trim();
+    if(!line){ closeList(); continue; }
+    if(line.startsWith('>')) continue; // publication note: internal only
+    let m;
+    if(m=line.match(/^###\s+(.*)/)){ closeList(); out.push(`<h3>${inline(m[1])}</h3>`); }
+    else if(m=line.match(/^##\s+(.*)/)){ closeList(); out.push(`<h2>${inline(m[1])}</h2>`); }
+    else if(m=line.match(/^#\s+(.*)/)){ closeList(); out.push(`<h1>${inline(m[1])}</h1>`); }
+    else if(m=line.match(/^[-*]\s+(.*)/)){ if(!list){ out.push('<ul>'); list=true; }
+      out.push(`<li>${inline(m[1])}</li>`); }
+    else { closeList(); out.push(`<p>${inline(line)}</p>`); } }
+  closeList(); return out.join('\n');
+}
+function legalPage(file,title){
+  const md=legalMarkdown(file);
+  if(!md) return null;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>${esc(title)} — Ayanfe</title>
+<meta name="description" content="Ayanfe ${esc(title.toLowerCase())} — for the one you chose.">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Ayanfe">
+<meta property="og:title" content="${esc(title)} — Ayanfe">
+<meta property="og:image" content="/og-image.png">
+<meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="/og-image.png">
+<meta name="theme-color" content="#2b0f1c">
+<link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
+<style>body{margin:0;background:#2b0f1c;color:#f7ead9;font-family:Outfit,system-ui,sans-serif;line-height:1.65}
+.wrap{max-width:760px;margin:0 auto;padding:28px 18px 60px}
+.card{background:#fff8ec;color:#3d1428;border-radius:22px;padding:30px 26px;box-shadow:0 24px 60px #0008}
+h1,h2{font-family:'Cormorant Garamond',serif;color:#6d1f3c}h1{font-size:40px;margin:.1em 0}h2{font-size:28px;margin:1.1em 0 .3em}
+a{color:#a63d5e;font-weight:600}.foot{text-align:center;opacity:.75;font-size:13px;margin-top:22px}
+.nav{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:18px}.nav a{color:#f3d9a4}</style></head>
+<body><div class="wrap"><nav class="nav"><a href="/">Ayanfe home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a><a href="mailto:support@ayanfe.app">Support: support@ayanfe.app (placeholder until the domain is live)</a></nav>
+<main class="card">${renderMarkdown(md)}</main>
+<p class="foot">Ayanfe — for the one you chose.</p></div></body></html>`;
 }
 
 // ---------- API ----------
 async function api(req,res,url){
   const p=url.pathname, m=req.method;
-  const body = ['POST','PATCH','PUT','DELETE'].includes(m) ? await readBody(req).catch(e=>({__err:e.message})) : {};
-  if(body.__err) return json(res,400,{error:body.__err});
+  const parsed = ['POST','PATCH','PUT','DELETE'].includes(m)
+    ? await readBodyRaw(req).catch(e=>({__err:e.message})) : {body:{},raw:''};
+  if(parsed.__err) return json(res,400,{error:parsed.__err});
+  const body=parsed.body, rawBody=parsed.raw;
+  if(!body||typeof body!=='object'||Array.isArray(body))
+    return json(res,400,{error:'Send a JSON object, please.'});
   if((p==='/api/health')&&m==='GET'){ try{ db.prepare('SELECT 1').get();
       return json(res,200,{ok:true,service:'ayanfe',env:process.env.NODE_ENV||'development',time:new Date().toISOString()}); }
     catch(e){ return json(res,503,{ok:false,error:'db unavailable'}); } }
@@ -199,6 +340,13 @@ async function api(req,res,url){
   // GET /api/geo/cities?country=NG&state=Oyo&q=iba · /api/geo/search?q=osogbo
   if(p.startsWith('/api/geo/')&&m==='GET'){
     const q=url.searchParams.get('q')||'', limit=url.searchParams.get('limit');
+    if(q.length>100||String(url.searchParams.get('country')||'').length>80||
+       String(url.searchParams.get('state')||url.searchParams.get('region')||'').length>80)
+      return json(res,400,{error:'That search is too long — type a few letters.'});
+    const geoKey='geo:'+clientIp(req);
+    if(rateLimited(geoKey,envInt('GEO_RATE_LIMIT',600),5*60e3))
+      return json(res,429,{error:'Too many location searches. Wait a little, love.'});
+    noteAttempt(geoKey);
     const cache={'Cache-Control':'public, max-age=86400'};
     if(p==='/api/geo/meta') return json(res,200,{counts:Geo.counts,source:Geo.META.source,
       licence:Geo.META.licence,built:Geo.META.built,selection:Geo.META.selection,
@@ -232,11 +380,16 @@ async function api(req,res,url){
       'Distance in km is shown only when both places have known coordinates — never estimated.'}});
 
   if(p==='/api/register'&&m==='POST'){
+    const regKey='register:'+clientIp(req);
+    if(rateLimited(regKey,envInt('REGISTER_RATE_LIMIT',30),3600e3))
+      return json(res,429,{error:'Too many sign-ups from here. Wait a little, love.'});
+    noteAttempt(regKey);
     const {name,email,password}=body;
-    if(typeof name!=='string'||!name.trim()||typeof email!=='string'||
-       !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||typeof password!=='string'||password.length<8)
-      return json(res,400,{error:'Name, a valid email and a password of 8+ characters, please.'});
-    if(body.ageConfirmed===false)
+    if(typeof name!=='string'||!name.trim()||name.length>200||typeof email!=='string'||
+       email.length>254||!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||
+       typeof password!=='string'||password.length<8||password.length>128)
+      return json(res,400,{error:'Name, a valid email and a password of 8–128 characters, please.'});
+    if(body.ageConfirmed!==true)
       return json(res,400,{error:'Ayanfe is for adults — you must confirm you are 18 or older.'});
     const hasLoc=body.city||body.geoId||body.geo_id||body.country||body.countryCode||body.manualLocation;
     const loc=hasLoc?parseLocation(body):{city:null,country:null,countryCode:null,region:null,state:null,tz:'Africa/Lagos',currency:'NGN',lat:null,lon:null,geoId:null,source:null};
@@ -244,17 +397,18 @@ async function api(req,res,url){
     try{ const r=db.prepare(`INSERT INTO users(email,name,pass,city,region,state,country,country_code,tz,lat,lon,currency,geo_id,location_source,age_confirmed_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(email.toLowerCase(),name.trim().slice(0,80),hashPass(password),loc.city,loc.region,loc.state,loc.country,loc.countryCode,loc.tz,loc.lat,loc.lon,loc.currency,loc.geoId,loc.source,
-        body.ageConfirmed===true?new Date().toISOString():null);
+        new Date().toISOString());
       startSession(res,r.lastInsertRowid,req);
       return json(res,201,{user:pubUser(db.prepare('SELECT * FROM users WHERE id=?').get(r.lastInsertRowid))});
     }catch(e){ if(/UNIQUE/.test(e.message)) return json(res,409,{error:'That email already has an account — log in.'}); throw e; } }
 
   if(p==='/api/login'&&m==='POST'){
-    const key=(req.socket.remoteAddress||'')+':'+(body.email||'').toLowerCase();
+    const emailIn=typeof body.email==='string'?body.email.slice(0,254):'';
+    const key=clientIp(req)+':'+emailIn.toLowerCase();
     if(rateLimited(key)) return json(res,429,{error:'Too many attempts. Wait 15 minutes, love.'});
-    const u=typeof body.email==='string'
-      ?db.prepare('SELECT * FROM users WHERE email=?').get(body.email.toLowerCase()):null;
-    if(!u||!checkPass(body.password,u.pass)){ noteAttempt(key);
+    const u=emailIn?db.prepare('SELECT * FROM users WHERE email=?').get(emailIn.toLowerCase()):null;
+    const passOk=checkPass(typeof body.password==='string'&&body.password.length<=128?body.password:'',u?u.pass:DUMMY_HASH);
+    if(!u||!passOk){ noteAttempt(key);
       return json(res,401,{error:'Email or password not right.'}); }
     loginAttempts.delete(key); startSession(res,u.id,req);
     return json(res,200,{user:pubUser(u)}); }
@@ -268,21 +422,25 @@ async function api(req,res,url){
   // wiring in lib/mailer.js — generic response, no account enumeration) ---
   if(p==='/api/password/forgot'&&m==='POST'){
     const message='If that email has an Ayanfe home, a reset link is on its way. It expires in 1 hour.';
-    const email=typeof body.email==='string'?body.email.toLowerCase():'';
-    const key='forgot:'+(req.socket.remoteAddress||'')+':'+email;
+    const email=typeof body.email==='string'?body.email.slice(0,254).toLowerCase():'';
+    const key='forgot:'+clientIp(req)+':'+email;
     if(rateLimited(key,5)) return json(res,429,{error:'Too many reset requests. Wait a little, love.'});
     noteAttempt(key);
     const u=email?db.prepare('SELECT * FROM users WHERE email=?').get(email):null;
-    if(u){ const token=rand(32);
-      db.prepare('DELETE FROM password_resets WHERE user_id=? AND used_at IS NULL').run(u.id);
-      db.prepare('INSERT INTO password_resets(token_hash,user_id,expires) VALUES(?,?,?)')
-        .run(sha(token),u.id,new Date(Date.now()+3600e3).toISOString());
-      const origin=process.env.APP_ORIGIN||
-        `${req.headers['x-forwarded-proto']||'http'}://${req.headers.host||'localhost'}`;
-      await mailer.sendPasswordReset(u.email,`${origin}/?reset=${token}`); }
-    return json(res,200,{ok:true,message,mailConfigured:mailer.configured()}); }
+    if(u){ const origin=appOrigin();
+      if(!origin) console.warn('[ayanfe] APP_ORIGIN unset/invalid — password-reset mail NOT sent (host headers are never trusted for reset links).');
+      else { // Never invalidate a live token: repeat requests are a no-op
+        // until it expires or is used, so nobody can DoS a victim's link.
+        const live=db.prepare('SELECT token_hash FROM password_resets WHERE user_id=? AND used_at IS NULL AND expires>?')
+          .get(u.id,new Date().toISOString());
+        if(!live){ const token=rand(32);
+          db.prepare('DELETE FROM password_resets WHERE user_id=? AND used_at IS NULL').run(u.id);
+          db.prepare('INSERT INTO password_resets(token_hash,user_id,expires) VALUES(?,?,?)')
+            .run(sha(token),u.id,new Date(Date.now()+3600e3).toISOString());
+          await mailer.sendPasswordReset(u.email,`${origin}/?reset=${token}`); } } }
+    return json(res,200,{ok:true,message}); }
   if(p==='/api/password/reset'&&m==='POST'){
-    if(typeof body.newPassword!=='string'||body.newPassword.length<8)
+    if(typeof body.newPassword!=='string'||body.newPassword.length<8||body.newPassword.length>128)
       return json(res,400,{error:'Choose a password of 8+ characters.'});
     const row=typeof body.token==='string'
       ?db.prepare('SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires>?')
@@ -298,14 +456,29 @@ async function api(req,res,url){
     return json(res,200,push.publicConfig()); }
   if(p==='/api/push/subscriptions'&&m==='GET'){ if(!needAuth())return;
     return json(res,200,{subscriptions:db.prepare(
-      'SELECT id,endpoint,platform,created_at FROM push_subscriptions WHERE user_id=?').all(user.id)}); }
+      'SELECT id,platform,created_at FROM push_subscriptions WHERE user_id=?').all(user.id)}); }
   if(p==='/api/push/subscribe'&&(m==='POST'||m==='DELETE')){ if(!needAuth())return;
     const endpoint=typeof body.endpoint==='string'?body.endpoint.trim():'';
     const platform=['web','fcm','apns'].includes(body.platform)?body.platform:'web';
     if(m==='DELETE'){ db.prepare('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?')
         .run(user.id,endpoint); return json(res,200,{ok:true}); }
-    const valid=platform==='web'?/^https:\/\/\S+$/.test(endpoint):endpoint.length>=16;
+    let valid=false;
+    if(platform==='web'){ try{ const u=new URL(endpoint);
+        const host=u.hostname.toLowerCase();
+        const v4=host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+        const privateV4=v4&&(+v4[1]===10||+v4[1]===127||+v4[1]===0||
+          (+v4[1]===172&&+v4[2]>=16&&+v4[2]<=31)||(+v4[1]===192&&+v4[2]===168)||
+          (+v4[1]===169&&+v4[2]===254)||+v4[1]>=224);
+        valid=u.protocol==='https:'&&!u.username&&!u.password&&
+          (!u.port||u.port==='443')&&host.includes('.')&&
+          host!=='localhost'&&!host.endsWith('.local')&&!host.endsWith('.internal')&&
+          !privateV4&&host!=='::1'&&!(host.includes(':')&&(host.startsWith('fe80:')||host.startsWith('fc')||host.startsWith('fd')));
+      }catch{ valid=false; } }
+    else valid=/^[A-Za-z0-9_\-:.]{16,1000}$/.test(endpoint);
     if(!valid||endpoint.length>1000) return json(res,400,{error:'That push endpoint does not look right.'});
+    const existing=db.prepare('SELECT id FROM push_subscriptions WHERE user_id=? AND endpoint=?').get(user.id,endpoint);
+    if(!existing&&db.prepare('SELECT COUNT(*) n FROM push_subscriptions WHERE user_id=?').get(user.id).n>=10)
+      return json(res,429,{error:'Too many devices subscribed — remove an old one first.'});
     db.prepare(`INSERT INTO push_subscriptions(user_id,endpoint,keys_json,platform) VALUES(?,?,?,?)
       ON CONFLICT(user_id,endpoint) DO UPDATE SET keys_json=excluded.keys_json,platform=excluded.platform`)
       .run(user.id,endpoint,body.keys?JSON.stringify(body.keys).slice(0,1000):null,platform);
@@ -340,6 +513,10 @@ async function api(req,res,url){
   // --- couple connect ---
   if(p==='/api/couple/invite'&&m==='POST'){ if(!needAuth())return;
     if(partnerOf(user)) return json(res,409,{error:'You already have your one person connected.'});
+    const invKey='invite-create:'+user.id;
+    if(rateLimited(invKey,30,3600e3)) return json(res,429,{error:'Too many invite codes. Wait a little, love.'});
+    noteAttempt(invKey);
+    db.prepare('DELETE FROM invites WHERE from_user=? AND used_by IS NULL').run(user.id); // new code revokes the old
     let code=rand(9).replace(/[-_]/g,'').slice(0,8).toUpperCase();
     while(code.length<8) code+=rand(3).replace(/[-_]/g,'').toUpperCase();
     code=code.slice(0,8);
@@ -355,26 +532,78 @@ async function api(req,res,url){
       .get(String(body.code||'').trim().toUpperCase(),new Date().toISOString());
     if(!inv){ noteAttempt(key);
       return json(res,404,{error:'That invite code is not valid (or already used or expired).'}); }
-    if(inv.from_user===user.id) return json(res,400,{error:'That is your own code — send it to your love.'});
+    if(inv.from_user===user.id){ noteAttempt(key);
+      return json(res,400,{error:'That is your own code — send it to your love.'}); }
+    const sd=validStartDate(body.start_date);
+    if(sd.error){ noteAttempt(key); return json(res,400,{error:sd.error}); }
     const other=db.prepare('SELECT * FROM users WHERE id=?').get(inv.from_user);
-    if(!other) return json(res,404,{error:'That invite code is not valid anymore.'});
-    if(partnerOf(other)) return json(res,409,{error:'They are already connected to someone.'});
-    const cid=db.prepare('INSERT INTO couples(start_date) VALUES(?)').run(body.start_date||null).lastInsertRowid;
+    if(!other||partnerOf(other)||blockedPair(user.id,other.id)){ noteAttempt(key); // generic: no code-validity/block oracle
+      return json(res,404,{error:'That invite code is not valid (or already used or expired).'}); }
+    const cid=db.prepare('INSERT INTO couples(start_date) VALUES(?)').run(sd.value).lastInsertRowid;
     db.prepare('UPDATE users SET couple_id=? WHERE id IN (?,?)').run(cid,user.id,other.id);
     db.prepare('UPDATE invites SET used_by=? WHERE code=?').run(user.id,inv.code);
     return json(res,200,{ok:true,partner:pubUser(other)}); }
   if(p==='/api/couple'&&m==='PATCH'){ if(!needCouple())return;
-    db.prepare('UPDATE couples SET start_date=? WHERE id=?').run(body.start_date||null,user.couple_id);
+    const sd=validStartDate(body.start_date);
+    if(sd.error) return json(res,400,{error:sd.error});
+    db.prepare('UPDATE couples SET start_date=? WHERE id=?').run(sd.value,user.couple_id);
     return json(res,200,{ok:true}); }
   if(p==='/api/couple/unlink'&&m==='POST'){ if(!needAuth())return;
     if(body.confirm!=='UNLINK') return json(res,400,{error:'Type UNLINK to confirm.'});
     dissolveCouple(user.couple_id);
     return json(res,200,{ok:true,note:'Unlinked. Shared couple data is deleted with the couple record; your own account and letters remain.'}); }
 
+  // --- safety: report + block (never paywalled, partner is not notified) ---
+  const REPORT_REASONS=['harassment','coercion_or_control','impersonation',
+    'sexual_content','threats_or_safety','spam_or_scam','other'];
+  if(p==='/api/safety/report'&&m==='POST'){ if(!needAuth())return;
+    const target=body.target==='content'?'content':'partner';
+    const reason=typeof body.reason==='string'?body.reason:'';
+    if(!REPORT_REASONS.includes(reason))
+      return json(res,400,{error:'Pick a reason for the report.'});
+    const details=typeof body.details==='string'?body.details.trim().slice(0,1000):'';
+    if(target==='content'&&!details)
+      return json(res,400,{error:'Tell us briefly what content you are reporting.'});
+    const partner=partnerOf(user);
+    if(target==='partner'&&!partner)
+      return json(res,409,{error:'You are not connected to a partner right now. You can still report content, or email support.'});
+    const repKey='report:'+user.id;
+    if(rateLimited(repKey,envInt('REPORT_RATE_LIMIT',5),3600e3))
+      return json(res,429,{error:'You have sent several reports already — we have them. Wait a little, or email support if it is urgent.'});
+    noteAttempt(repKey);
+    const id=db.prepare(`INSERT INTO reports(reporter_id,reported_user_id,couple_id,target_type,reason,details)
+      VALUES(?,?,?,?,?,?)`)
+      .run(user.id,partner?partner.id:null,user.couple_id||null,target,reason,details||null).lastInsertRowid;
+    return json(res,201,{ok:true,reportId:id,status:'open',
+      note:'Report received and stored for review. Your partner is not notified.',
+      suggestion:partner?'If you do not feel safe, you can unlink now (shared couple data is deleted) or block them below — blocking unlinks you and stops them reconnecting with you.':null,
+      canUnlink:!!partner,canBlock:!!partner}); }
+  if(p==='/api/safety/reports'&&m==='GET'){ if(!needAuth())return;
+    return json(res,200,{reports:db.prepare(
+      'SELECT id,target_type,reason,status,created_at FROM reports WHERE reporter_id=? ORDER BY id DESC').all(user.id)}); }
+  if(p==='/api/safety/block'&&m==='POST'){ if(!needAuth())return;
+    if(body.confirm!=='BLOCK') return json(res,400,{error:'Type BLOCK to confirm.'});
+    const partner=partnerOf(user);
+    if(!partner) return json(res,409,{error:'You are not connected to a partner right now.'});
+    db.prepare('INSERT OR IGNORE INTO blocks(blocker_id,blocked_id) VALUES(?,?)').run(user.id,partner.id);
+    dissolveCouple(user.couple_id); // block = unlink + no reconnect (checked on invite accept)
+    return json(res,200,{ok:true,blocked:true,
+      note:'Blocked and unlinked. Shared couple data is deleted, and this person cannot reconnect with you. You can undo this in the Us tab.'}); }
+  if(p==='/api/safety/blocks'&&m==='GET'){ if(!needAuth())return;
+    return json(res,200,{blocks:db.prepare(
+      `SELECT b.blocked_id AS userId,u.name,b.created_at FROM blocks b
+       LEFT JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC`).all(user.id)}); }
+  if(p==='/api/safety/block'&&m==='DELETE'){ if(!needAuth())return;
+    if(!isInt(body.userId)) return json(res,400,{error:'Pick who to unblock.'});
+    const r=db.prepare('DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?').run(user.id,body.userId);
+    if(!r.changes) return json(res,404,{error:'That person is not blocked by you.'});
+    return json(res,200,{ok:true,note:'Unblocked. Nothing reconnects automatically — connecting again needs a fresh invite code.'}); }
+
   // --- today ---
   if(p==='/api/today'&&m==='GET'){ if(!needCouple())return;
     const day=coupleDay();
-    const idx=parseInt(sha(user.couple_id+day).slice(0,8),16)%C.QUESTIONS.length;
+    const coupleRow=db.prepare('SELECT * FROM couples WHERE id=?').get(user.couple_id);
+    const question=C.questionForDay(user.couple_id+':'+(coupleRow?.created_at||''),day,coupleRow?.created_at);
     const rows=db.prepare('SELECT * FROM daily_answers WHERE couple_id=? AND day=?').all(user.couple_id,day);
     const mine=rows.find(r=>r.user_id===user.id), theirs=rows.find(r=>r.user_id!==user.id);
     // streak: consecutive days (ending today or yesterday) where both answered
@@ -382,14 +611,18 @@ async function api(req,res,url){
     for(let i=0;i<365;i++){ const ds=d.toISOString().slice(0,10);
       const n=db.prepare('SELECT COUNT(DISTINCT user_id) n FROM daily_answers WHERE couple_id=? AND day=?').get(user.couple_id,ds).n;
       if(n>=2) streak++; else if(i>0) break; d.setUTCDate(d.getUTCDate()-1); }
-    return json(res,200,{day,question:C.QUESTIONS[idx],myAnswer:mine?.answer||null,
+    return json(res,200,{day,question,myAnswer:mine?.answer||null,
       partnerAnswered:!!theirs,partnerAnswer:(mine&&theirs)?theirs.answer:null,streak}); }
   if(p==='/api/today/answer'&&m==='POST'){ if(!needCouple())return;
     if(typeof body.answer!=='string'||!body.answer.trim()) return json(res,400,{error:'Write something, even one line.'});
     const day=coupleDay();
-    const idx=parseInt(sha(user.couple_id+day).slice(0,8),16)%C.QUESTIONS.length;
+    const rows=db.prepare('SELECT user_id FROM daily_answers WHERE couple_id=? AND day=?').all(user.couple_id,day);
+    if(rows.length>=2&&rows.some(r=>r.user_id===user.id))
+      return json(res,409,{error:'You have both answered — today\'s answers are sealed with love.'});
+    const coupleRow=db.prepare('SELECT * FROM couples WHERE id=?').get(user.couple_id);
+    const question=C.questionForDay(user.couple_id+':'+(coupleRow?.created_at||''),day,coupleRow?.created_at);
     db.prepare('INSERT INTO daily_answers(couple_id,user_id,day,question,answer) VALUES(?,?,?,?,?) ON CONFLICT(couple_id,user_id,day) DO UPDATE SET answer=excluded.answer')
-      .run(user.couple_id,user.id,day,C.QUESTIONS[idx],body.answer.trim().slice(0,2000));
+      .run(user.couple_id,user.id,day,question,body.answer.trim().slice(0,2000));
     return json(res,200,{ok:true}); }
 
   // --- goals ---
@@ -414,7 +647,11 @@ async function api(req,res,url){
     if(!g) return json(res,404,{error:'Goal not found.'});
     if(gm[2]==='done'){ db.prepare('UPDATE goals SET done=1 WHERE id=?').run(g.id); return json(res,200,{ok:true}); }
     if(g.done) return json(res,409,{error:'That goal is done — celebrate it, then set the next one.'});
-    const prog=Math.max(0,Math.min(100,Math.round(+body.progress||0)));
+    if(typeof body.progress!=='number'||!Number.isFinite(body.progress))
+      return json(res,400,{error:'Progress is a number from 0 to 100.'});
+    if(db.prepare("SELECT COUNT(*) n FROM goal_checkins WHERE user_id=? AND date(created_at)=date('now')").get(user.id).n>=50)
+      return json(res,429,{error:'That is plenty of check-ins for today, love.'});
+    const prog=Math.max(0,Math.min(100,Math.round(body.progress)));
     db.prepare('INSERT INTO goal_checkins(goal_id,user_id,progress,note) VALUES(?,?,?,?)')
       .run(g.id,user.id,prog,body.note?String(body.note).slice(0,500):null);
     return json(res,201,{ok:true}); }
@@ -422,6 +659,11 @@ async function api(req,res,url){
     const fields=['grateful','hard','hopeful'].map(k=>
       typeof body[k]==='string'&&body[k].trim()?body[k].trim().slice(0,1000):null);
     if(fields.every(f=>!f)) return json(res,400,{error:'Write at least one line — grateful, hard, or hopeful.'});
+    const nowD=new Date(); const monday=new Date(Date.UTC(nowD.getUTCFullYear(),nowD.getUTCMonth(),nowD.getUTCDate()));
+    monday.setUTCDate(monday.getUTCDate()-((monday.getUTCDay()+6)%7));
+    if(db.prepare('SELECT id FROM weekly_reviews WHERE couple_id=? AND created_at>=?')
+        .get(user.couple_id,monday.toISOString().slice(0,19).replace('T',' ')))
+      return json(res,409,{error:'This week\'s review is already written — one per week, together.'});
     db.prepare('INSERT INTO weekly_reviews(couple_id,user_id,grateful,hard,hopeful) VALUES(?,?,?,?,?)')
       .run(user.couple_id,user.id,...fields);
     return json(res,201,{ok:true}); }
@@ -470,14 +712,27 @@ async function api(req,res,url){
       l.answers=db.prepare('SELECT * FROM letter_answers WHERE letter_id=? ORDER BY id DESC').all(l.id)
         .map(a=>({...a,answers:JSON.parse(a.answers)})); l.link=`/l/${l.slug}`; }
     return json(res,200,{letters}); }
+  const letterMatch=p.match(/^\/api\/letters\/(\d+)(\/close)?$/);
+  if(letterMatch&&(m==='DELETE'||(m==='POST'&&letterMatch[2]))){ if(!needAuth())return;
+    const letter=db.prepare('SELECT * FROM letters WHERE id=? AND creator_id=?').get(+letterMatch[1],user.id);
+    if(!letter) return json(res,404,{error:'Letter not found.'});
+    if(m==='DELETE'){ db.prepare('DELETE FROM letter_answers WHERE letter_id=?').run(letter.id);
+      db.prepare('DELETE FROM letters WHERE id=?').run(letter.id);
+      return json(res,200,{ok:true,note:'Letter deleted — its link no longer opens.'}); }
+    if(letter.closed_at) return json(res,200,{ok:true,closed:true,note:'Already closed.'});
+    db.prepare('UPDATE letters SET closed_at=CURRENT_TIMESTAMP WHERE id=?').run(letter.id);
+    return json(res,200,{ok:true,closed:true,note:'Letter closed — no new answers can be added.'}); }
   if(p==='/api/letters'&&m==='POST'){ if(!needAuth())return;
-    const t=C.LETTER_TEMPLATES[body.template]||C.LETTER_TEMPLATES['just-because'];
+    if(db.prepare('SELECT COUNT(*) n FROM letters WHERE creator_id=?').get(user.id).n>=200)
+      return json(res,429,{error:'That is a lot of letters, love — delete an old one first.'});
+    const t=(typeof body.template==='string'&&Object.hasOwn(C.LETTER_TEMPLATES,body.template))
+      ?C.LETTER_TEMPLATES[body.template]:C.LETTER_TEMPLATES['just-because'];
     const custom=Array.isArray(body.questions)
       ?body.questions.filter(q=>typeof q==='string'&&q.trim()).map(q=>q.trim().slice(0,300)).slice(0,6):[];
     const questions=custom.length?custom:t.questions;
     const slug=rand(9);
     db.prepare('INSERT INTO letters(slug,creator_id,template,title,intro,body,questions) VALUES(?,?,?,?,?,?,?)')
-      .run(slug,user.id,C.LETTER_TEMPLATES[body.template]?body.template:'just-because',
+      .run(slug,user.id,(typeof body.template==='string'&&Object.hasOwn(C.LETTER_TEMPLATES,body.template))?body.template:'just-because',
         String(body.title||t.title).slice(0,120),String(body.intro||t.intro).slice(0,300),
         body.body?String(body.body).slice(0,5000):null,JSON.stringify(questions));
     return json(res,201,{slug,link:`/l/${slug}`}); }
@@ -513,14 +768,18 @@ async function api(req,res,url){
     for(const g of games){ if(streakWho===null){streakWho=g.winnerId;streak=1;}
       else if(g.winnerId===streakWho) streak++; else break; }
     const allMoments=games.flatMap(g=>g.moments.map(mo=>({...mo,gameId:g.id})));
+    const latest=[...allMoments].sort((x,y)=>String(x.at||'').localeCompare(String(y.at||''))||x.gameId-y.gameId).slice(-5);
     return json(res,200,{games,played:games.length,wins,
       winStreak:streak?{who:streakWho,whoName:nameOf(streakWho),count:streak}:null,
-      bestMoments:{captures:allMoments.filter(mo=>mo.type==='capture').length,
-        latest:allMoments.slice(-5)},
+      bestMoments:{captures:allMoments.filter(mo=>mo.type==='capture').length,latest},
       memories:db.prepare('SELECT * FROM memories WHERE couple_id=? ORDER BY id DESC LIMIT 20').all(user.couple_id)}); }
   if(p==='/api/memories'&&m==='GET'){ if(!needCouple())return;
     return json(res,200,{memories:db.prepare('SELECT * FROM memories WHERE couple_id=? ORDER BY id DESC').all(user.couple_id)}); }
   if(p==='/api/ludo'&&m==='POST'){ if(!needCouple())return;
+    const existing=currentGame();
+    if(existing){ const es=JSON.parse(existing.state);
+      if(es.winner===null) return json(res,409,{error:'A game is already in play — finish it first, my love.'});
+      return json(res,409,{error:'That game is finished — ask for a rematch so your love can accept it.'}); }
     const partner=partnerOf(user);
     const stake=String(body.stake||'').trim().slice(0,140)||null;
     const id=db.prepare("INSERT INTO ludo_games(couple_id,p0,p1,state,stake,status) VALUES(?,?,?,?,?,'playing')")
@@ -546,11 +805,17 @@ async function api(req,res,url){
     db.prepare('UPDATE ludo_games SET rematch_by=NULL WHERE id=?').run(g.id);
     return json(res,201,{game:gameView(db.prepare('SELECT * FROM ludo_games WHERE id=?').get(id))}); }
   if(p==='/api/ludo/rematch/decline'&&m==='POST'){ if(!needCouple())return;
-    const g=currentGame(); if(g) db.prepare('UPDATE ludo_games SET rematch_by=NULL WHERE id=?').run(g.id);
-    return json(res,200,{game:gameView(currentGame()),note:'Rematch declined kindly. The winner keeps bragging rights — for now.'}); }
+    const g=currentGame();
+    if(!g||!g.rematch_by) return json(res,409,{error:'No rematch waiting to decline.'});
+    const mine=g.rematch_by===user.id;
+    db.prepare('UPDATE ludo_games SET rematch_by=NULL WHERE id=?').run(g.id);
+    return json(res,200,{game:gameView(currentGame()),
+      note:mine?'Rematch request withdrawn.':'Rematch declined kindly. The winner keeps bragging rights — for now.'}); }
   if(p==='/api/ludo/save-memory'&&m==='POST'){ if(!needCouple())return;
     const g=currentGame(); if(!g) return json(res,404,{error:'No game to save.'});
     const s=JSON.parse(g.state); if(s.winner===null) return json(res,409,{error:'Finish the game first, then save the memory.'});
+    const already=db.prepare('SELECT * FROM memories WHERE game_id=?').get(g.id);
+    if(already) return json(res,409,{error:'That game is already saved in your memories.',memory:already});
     const winnerId=s.winner===0?g.p0:g.p1;
     const title=`Ludo night — ${nameOf(winnerId)} won${g.stake?` (${g.stake})`:''}`;
     const bodyText=String(body.note||'').trim().slice(0,500)||
@@ -563,24 +828,27 @@ async function api(req,res,url){
     const me=user.id===g.p0?0:1; let s=JSON.parse(g.state);
     try{
       if(p.endsWith('taunt')||p.endsWith('line')){ const messages=JSON.parse(g.taunts||'[]');
-        let text=String(body.text||'').trim().slice(0,200),
-          category=C.ROMANTIC_LINES[body.category]?body.category:'free';
-        if(body.category&&body.index!=null){ const lines=C.ROMANTIC_LINES[body.category];
-          if(!lines||!lines[+body.index]) return json(res,400,{error:'Pick one of the romantic lines, or write your own.'});
-          text=lines[+body.index]; }
+        let text=typeof body.text==='string'?body.text.trim().slice(0,200):'',
+          category=(typeof body.category==='string'&&Object.hasOwn(C.ROMANTIC_LINES,body.category))?body.category:'free';
+        if(body.category!==undefined&&body.index!==undefined){ const lines=category!=='free'?C.ROMANTIC_LINES[category]:null;
+          if(!lines||!isInt(body.index)||body.index<0||body.index>=lines.length)
+            return json(res,400,{error:'Pick one of the romantic lines, or write your own.'});
+          text=lines[body.index]; }
         if(!text) return json(res,400,{error:'Say something sweet first.'});
         messages.push({by:user.special_name||user.name,byId:user.id,text,category,at:new Date().toISOString()});
         db.prepare('UPDATE ludo_games SET taunts=? WHERE id=?').run(JSON.stringify(messages.slice(-50)),g.id);
       } else if(p.endsWith('roll')){ if(s.turn!==me) return json(res,409,{error:"Your love's turn."});
         s=Ludo.roll(s).state;
         db.prepare('UPDATE ludo_games SET state=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').run(JSON.stringify(s),g.id);
-      } else { const before=s.pieces[me][+body.piece];
-        const result=Ludo.move(s,me,+body.piece); s=result.state;
+      } else { if(!isInt(body.piece)||body.piece<0||body.piece>3)
+          return json(res,400,{error:'Pick a piece (0–3).'});
+        const before=s.pieces[me][body.piece];
+        const result=Ludo.move(s,me,body.piece); s=result.state;
         const moments=JSON.parse(g.moments||'[]');
         if(result.captured.length) moments.push({type:'capture',by:user.id,byName:user.special_name||user.name,
           text:`${user.special_name||user.name} captured ${result.captured.length} piece${result.captured.length>1?'s':''} — and already had the heart.`,
           at:new Date().toISOString()});
-        if(s.pieces[me][+body.piece]===56&&before!==56) moments.push({type:'home',by:user.id,
+        if(s.pieces[me][body.piece]===56&&before!==56) moments.push({type:'home',by:user.id,
           byName:user.special_name||user.name,text:`${user.special_name||user.name} brought a piece home.`,
           at:new Date().toISOString()});
         if(s.winner!==null){ const winnerId=s.winner===0?g.p0:g.p1;
@@ -600,7 +868,11 @@ async function api(req,res,url){
     const logs=db.prepare('SELECT * FROM care_logs WHERE user_id=? ORDER BY start_date DESC').all(uid);
     let predictions=[];
     if(logs.length){ const last=new Date(logs[0].start_date+'T12:00:00Z');
-      for(let i=1;i<=3;i++){ const d=new Date(last); d.setUTCDate(d.getUTCDate()+set.cycle_len*i);
+      const today=new Date().toISOString().slice(0,10);
+      // Roll forward past stale cycles: predictions are always upcoming.
+      let first=new Date(last); first.setUTCDate(first.getUTCDate()+set.cycle_len);
+      while(first.toISOString().slice(0,10)<=today) first.setUTCDate(first.getUTCDate()+set.cycle_len);
+      for(let i=0;i<3;i++){ const d=new Date(first); d.setUTCDate(d.getUTCDate()+set.cycle_len*i);
         predictions.push(d.toISOString().slice(0,10)); } }
     return {settings:set,logs,predictions,estimateNote:'Estimate only — bodies vary. Not medical or contraception advice.'}; };
   if(p==='/api/care'&&m==='GET'){ if(!needAuth())return; return json(res,200,careView(user.id)); }
@@ -611,6 +883,11 @@ async function api(req,res,url){
       return json(res,400,{error:'Pick a real start date.'});
     if(sd>new Date(Date.now()+864e5).toISOString().slice(0,10))
       return json(res,400,{error:'That date is in the future — log it when it starts.'});
+    if(sd<'2000-01-01') return json(res,400,{error:'Pick a real start date.'});
+    if(db.prepare('SELECT id FROM care_logs WHERE user_id=? AND start_date=?').get(user.id,sd))
+      return json(res,409,{error:'That start date is already logged.'});
+    if(db.prepare('SELECT COUNT(*) n FROM care_logs WHERE user_id=?').get(user.id).n>=1000)
+      return json(res,429,{error:'That is a lifetime of logs, love — delete an old one first.'});
     db.prepare('INSERT INTO care_logs(user_id,start_date,note) VALUES(?,?,?)')
       .run(user.id,sd,body.note?String(body.note).slice(0,500):null);
     return json(res,201,careView(user.id)); }
@@ -620,10 +897,22 @@ async function api(req,res,url){
     if(!r.changes) return json(res,404,{error:'Log not found.'});
     return json(res,200,careView(user.id)); }
   if(p==='/api/care/settings'&&m==='PATCH'){ if(!needAuth())return;
-    const sharing=['private','dates','reminders'].includes(body.sharing)?body.sharing:'private';
+    const cur=db.prepare('SELECT * FROM care_settings WHERE user_id=?').get(user.id)
+      ||{sharing:'private',cycle_len:28,period_len:5};
+    // Partial PATCH: omitted fields keep their current values.
+    let sharing=cur.sharing, cycle=cur.cycle_len, period=cur.period_len;
+    if(body.sharing!==undefined){ if(!['private','dates','reminders'].includes(body.sharing))
+        return json(res,400,{error:'Sharing can be private, dates, or reminders.'});
+      sharing=body.sharing; }
+    if(body.cycle_len!==undefined){ if(!isInt(body.cycle_len))
+        return json(res,400,{error:'Cycle length is a whole number of days.'});
+      cycle=Math.max(20,Math.min(45,body.cycle_len)); }
+    if(body.period_len!==undefined){ if(!isInt(body.period_len))
+        return json(res,400,{error:'Period length is a whole number of days.'});
+      period=Math.max(2,Math.min(10,body.period_len)); }
     db.prepare(`INSERT INTO care_settings(user_id,sharing,cycle_len,period_len) VALUES(?,?,?,?)
       ON CONFLICT(user_id) DO UPDATE SET sharing=excluded.sharing,cycle_len=excluded.cycle_len,period_len=excluded.period_len`)
-      .run(user.id,sharing,Math.max(20,Math.min(45,+body.cycle_len||28)),Math.max(2,Math.min(10,+body.period_len||5)));
+      .run(user.id,sharing,cycle,period);
     return json(res,200,careView(user.id)); }
   if(p==='/api/care/partner'&&m==='GET'){ if(!needCouple())return;
     const partner=partnerOf(user); const v=careView(partner.id);
@@ -636,10 +925,13 @@ async function api(req,res,url){
   // Squad stubbed cleanly, NO fake success. In-app store builds must use Play
   // Billing / Apple IAP for in-app purchase; gift checkout runs on web (Squad
   // in Nigeria) inside store rules — no steering/loophole copy in store apps.
+  const giftExpired=g=>g.status==='active'&&g.expires_at&&g.expires_at<=new Date().toISOString();
   const giftView=(g,viewer)=>{ const payer=db.prepare('SELECT name,special_name FROM users WHERE id=?').get(g.payer_id);
     const recip=g.recipient_id?db.prepare('SELECT name,special_name FROM users WHERE id=?').get(g.recipient_id):null;
     return {id:g.id,kind:g.kind,plan:g.plan,amount:g.amount,currency:g.currency,
-      message:viewer.id===g.payer_id||g.status==='active'?g.message:null,
+      // Message is the payer's until the gift is ACTIVE: a quiet pending
+      // gift must not leak its letter before payment lands.
+      message:(viewer.id===g.payer_id||(viewer.id===g.recipient_id&&g.status==='active'))?g.message:null,
       reveal:g.reveal,renewal:g.renewal,status:g.status,startsAt:g.starts_at,expiresAt:g.expires_at,
       seen:!!g.seen_at,createdAt:g.created_at,
       payerName:payer?.special_name||payer?.name||null,recipientName:recip?.special_name||recip?.name||null,
@@ -647,12 +939,16 @@ async function api(req,res,url){
   if(p==='/api/premium'&&m==='GET'){ if(!needAuth())return;
     const all=db.prepare('SELECT * FROM premium_gifts WHERE payer_id=? OR recipient_id=? ORDER BY id DESC').all(user.id,user.id);
     // A pending surprise stays hidden from the recipient until payment activates it.
-    const visible=all.filter(g=>g.payer_id===user.id||g.status==='active'||g.reveal==='quiet');
+    const visible=all.filter(g=>g.payer_id===user.id||
+      (user.couple_id&&g.couple_id===user.couple_id&&(g.status==='active'||g.reveal==='quiet')));
     return json(res,200,{premium:pubUser(user).premium,premiumUntil:premiumUntilFor(user),
       plans:Object.values(PLANS),romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,gifts:visible.map(g=>giftView(g,user)),
       paymentsConfigured:!!process.env.SQUAD_SECRET_KEY}); }
   if(p==='/api/premium/checkout'&&m==='POST'){ if(!needAuth())return;
-    const plan=PLANS[body.plan]; if(!plan) return json(res,400,{error:'Choose monthly (₦1,000) or yearly (₦10,000).'});
+    const plan=(typeof body.plan==='string'&&Object.hasOwn(PLANS,body.plan))?PLANS[body.plan]:null;
+    if(!plan) return json(res,400,{error:'Choose monthly (₦1,000) or yearly (₦10,000).'});
+    if(db.prepare("SELECT COUNT(*) n FROM premium_gifts WHERE payer_id=? AND status='pending_payment'").get(user.id).n>=10)
+      return json(res,429,{error:'Too many unpaid checkouts waiting — cancel one first.'});
     const mode=body.mode==='gift'?'gift':'us';
     const partner=partnerOf(user);
     if(mode==='gift'&&!partner) return json(res,409,{error:'Connect with your partner first, then you can gift them Premium.'});
@@ -677,47 +973,95 @@ async function api(req,res,url){
   if(giftMatch&&m==='POST'){ if(!needAuth())return;
     const g=db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(+giftMatch[1]);
     if(!g||(g.payer_id!==user.id&&g.recipient_id!==user.id)) return json(res,404,{error:'Gift not found.'});
-    if(giftMatch[2]==='seen'){ if(g.recipient_id!==user.id) return json(res,403,{error:'Only the person who received the gift can open the reveal.'});
+    const isRecipient=g.recipient_id===user.id&&g.payer_id!==user.id;
+    // Pending surprise: recipient must not even learn it exists.
+    if(isRecipient&&g.status==='pending_payment'&&g.reveal==='surprise')
+      return json(res,404,{error:'Gift not found.'});
+    // Ex-partner revoked: recipient rights live only inside the current couple.
+    const stillPartner=isRecipient&&user.couple_id&&g.couple_id===user.couple_id&&
+      partnerOf(user)?.id===g.payer_id;
+    if(isRecipient&&!stillPartner) return json(res,404,{error:'Gift not found.'});
+    const expired=giftExpired(g);
+    if(giftMatch[2]==='seen'){
+      if(g.recipient_id!==user.id) return json(res,403,{error:'Only the person who received the gift can open the reveal.'});
+      if(g.kind!=='gift'||g.status!=='active'||expired)
+        return json(res,409,{error:'This gift is not ready to open.'});
       db.prepare('UPDATE premium_gifts SET seen_at=CURRENT_TIMESTAMP WHERE id=?').run(g.id); }
     else if(giftMatch[2]==='cancel'){ if(g.payer_id!==user.id) return json(res,403,{error:'Only the payer can cancel renewal.'});
-      if(!['pending_payment','active'].includes(g.status)) return json(res,409,{error:'This gift is already '+g.status+'.'});
+      if(!['pending_payment','active'].includes(g.status)||expired)
+        return json(res,409,{error:'This gift is already '+(expired?'expired':g.status)+'.'});
       // Pending cancels now; active keeps access to expiry, renewal stops.
       db.prepare("UPDATE premium_gifts SET status=?,renewal='none' WHERE id=?")
         .run(g.status==='pending_payment'?'cancelled':'active',g.id); }
     else { const want=body.renewal;
       if(!['payer','partner','none'].includes(want)) return json(res,400,{error:'Renewal can be payer, partner, or none.'});
+      if(g.status!=='active'||expired)
+        return json(res,409,{error:'Renewal can only change on an active gift.'});
+      if(want==='partner'&&g.kind!=='gift')
+        return json(res,403,{error:'Pay-for-us renewal stays with the payer — partner takeover is for gifts only.'});
       if(want==='partner'&&g.recipient_id!==user.id)
         return json(res,403,{error:'Your partner can only take over renewal by accepting it themselves — nobody is charged without their own consent.'});
       if(want==='payer'&&g.payer_id!==user.id) return json(res,403,{error:'Only the payer can put renewal back on themselves.'});
+      if(want==='none'&&g.kind!=='gift'&&g.payer_id!==user.id)
+        return json(res,403,{error:'Only the payer can stop pay-for-us renewal.'});
       if(want==='none'&&g.payer_id!==user.id&&g.recipient_id!==user.id) return json(res,403,{error:'Not yours to change.'});
       db.prepare('UPDATE premium_gifts SET renewal=? WHERE id=?').run(want,g.id); }
     return json(res,200,{gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)}); }
   if(p==='/api/premium/webhook'&&m==='POST'){
     if(!process.env.SQUAD_WEBHOOK_SECRET) return json(res,501,{error:'Webhook secret not configured.'});
+    // HMAC over the RAW request bytes — re-serialised JSON is not the signed body.
     const sig=String(req.headers['x-squad-encrypted-body']||'').toUpperCase();
-    const expect=crypto.createHmac('sha512',process.env.SQUAD_WEBHOOK_SECRET).update(JSON.stringify(body)).digest('hex').toUpperCase();
+    const expect=crypto.createHmac('sha512',process.env.SQUAD_WEBHOOK_SECRET).update(rawBody).digest('hex').toUpperCase();
     if(sig.length!==expect.length||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expect)))
       return json(res,401,{error:'Bad signature.'});
-    // Activation only on a verified success event naming a pending gift.
-    // Payload shape to re-verify in Squad sandbox before live keys.
-    const data=body.data||body; const meta=data.metadata||data.meta||{};
-    const giftId=+(meta.gift_id||data.gift_id||0);
-    const ok=/success/i.test(String(body.event||data.transaction_status||data.status||''));
-    if(ok&&giftId){ const g=db.prepare("SELECT * FROM premium_gifts WHERE id=? AND status='pending_payment'").get(giftId);
-      // If the event names an amount, it must match the gift (kobo or naira).
-      const paid=data.amount!=null?+data.amount:null;
-      const amountOk=paid==null||paid===g?.amount*100||paid===g?.amount;
-      if(g&&amountOk){ const plan=PLANS[g.plan]; const now=new Date();
-        const base=g.couple_id?premiumUntilFor(db.prepare('SELECT * FROM users WHERE id=?').get(g.payer_id)):null;
-        const start=base&&base>now.toISOString()?new Date(base):now;
-        const expires=new Date(start.getTime()+plan.days*864e5).toISOString();
-        db.prepare("UPDATE premium_gifts SET status='active',starts_at=?,expires_at=?,paid_at=CURRENT_TIMESTAMP,provider_ref=? WHERE id=?")
-          .run(start.toISOString(),expires,String(data.transaction_ref||data.reference||'')||null,g.id);
-        if(g.couple_id) db.prepare('UPDATE users SET premium_until=? WHERE couple_id=? AND (premium_until IS NULL OR premium_until<?)')
-          .run(expires,g.couple_id,expires);
-        else db.prepare('UPDATE users SET premium_until=? WHERE id=?').run(expires,g.payer_id);
-        return json(res,200,{ok:true,activated:true,giftId:g.id,expiresAt:expires}); } }
-    return json(res,200,{ok:true,activated:false,note:'Signature verified; no pending gift matched this event.'}); }
+    const data=(body.data&&typeof body.data==='object'&&!Array.isArray(body.data))?body.data:body;
+    const meta=(data.metadata&&typeof data.metadata==='object')?data.metadata:
+      ((data.meta&&typeof data.meta==='object')?data.meta:{});
+    const gidRaw=meta.gift_id!==undefined?meta.gift_id:data.gift_id;
+    const giftId=isInt(gidRaw)?gidRaw:(typeof gidRaw==='string'&&/^\d+$/.test(gidRaw)?+gidRaw:0);
+    // Exact success allowlist — 'unsuccessful' must never match /success/.
+    const SUCCESS=new Set(['charge_success','success','successful','transaction_success',
+      'payment_success','charge.success','payment.successful']);
+    const states=[body.event,data.transaction_status,data.status]
+      .filter(v=>typeof v==='string').map(v=>v.trim().toLowerCase());
+    const ok=states.some(v=>SUCCESS.has(v))&&
+      !states.some(v=>/fail|unsuccess|declin|revers|refund|cancel|pending|abandon/.test(v));
+    const no=(note)=>json(res,200,{ok:true,activated:false,note});
+    if(!ok||!giftId) return no('Signature verified; not a success event for a gift.');
+    const g=db.prepare("SELECT * FROM premium_gifts WHERE id=? AND status='pending_payment'").get(giftId);
+    if(!g) return no('Signature verified; no pending gift matched this event.');
+    // Amount in kobo ONLY, currency NGN, both required.
+    if(!isInt(data.amount)||data.amount!==g.amount*100) return no('Amount mismatch (kobo).');
+    if(String(data.currency||'').toUpperCase()!=='NGN') return no('Currency mismatch.');
+    // Metadata, when present, must name this gift's people/plan.
+    if(meta.payer_id!==undefined&&+meta.payer_id!==g.payer_id) return no('Payer mismatch.');
+    if(meta.recipient_id!==undefined&&+meta.recipient_id!==(g.recipient_id||0)) return no('Recipient mismatch.');
+    if(meta.plan!==undefined&&meta.plan!==g.plan) return no('Plan mismatch.');
+    if(meta.couple_id!==undefined&&+meta.couple_id!==(g.couple_id||0)) return no('Couple mismatch.');
+    const ref=String(data.transaction_ref||data.reference||'').trim();
+    if(!ref||ref.length>200) return no('Missing provider reference.');
+    if(db.prepare('SELECT id FROM premium_gifts WHERE provider_ref=? AND id<>?').get(ref,g.id))
+      return no('Provider reference already used.');
+    // Dissolved couple: a couple payment cannot activate after unlink/delete.
+    const payer=db.prepare('SELECT * FROM users WHERE id=?').get(g.payer_id);
+    if(!payer) return no('Payer account gone.');
+    if(g.recipient_id){ const recip=db.prepare('SELECT * FROM users WHERE id=?').get(g.recipient_id);
+      if(!recip||!g.couple_id||payer.couple_id!==g.couple_id||recip.couple_id!==g.couple_id)
+        return no('Couple no longer together — gift not activated.'); }
+    else if(g.couple_id&&payer.couple_id!==g.couple_id) return no('Couple dissolved — not activated.');
+    const plan=PLANS[g.plan]; const now=new Date();
+    // Stack, never downgrade: extend from current entitlement if it runs later.
+    const base=premiumUntilFor(payer);
+    const start=base&&base>now.toISOString()?new Date(base):now;
+    const expires=new Date(start.getTime()+plan.days*864e5).toISOString();
+    try{
+      db.prepare("UPDATE premium_gifts SET status='active',starts_at=?,expires_at=?,paid_at=CURRENT_TIMESTAMP,provider_ref=? WHERE id=? AND status='pending_payment'")
+        .run(start.toISOString(),expires,ref,g.id);
+    }catch(e){ return no('Provider reference already used.'); }
+    // premium_until is payer-owned; partner coverage comes from the gift row.
+    db.prepare('UPDATE users SET premium_until=? WHERE id=? AND (premium_until IS NULL OR premium_until<?)')
+      .run(expires,g.payer_id,expires);
+    return json(res,200,{ok:true,activated:true,giftId:g.id,expiresAt:expires}); }
 
   // --- cover a date / put money toward a goal (pledge tracking; Ayanfe holds no money) ---
   if(p==='/api/contributions'&&m==='GET'){ if(!needCouple())return;
@@ -725,13 +1069,19 @@ async function api(req,res,url){
       note:'Pledges are tracked here; money moves partner-to-partner outside Ayanfe until a licensed payment partner is live. Ayanfe holds no money.'}); }
   if(p==='/api/contributions'&&m==='POST'){ if(!needCouple())return;
     const kind=body.kind; if(!['date','goal'].includes(kind)) return json(res,400,{error:'Contribute to a date or a goal.'});
+    if(!isInt(body.ref_id)) return json(res,400,{error:'Pick the date or goal.'});
     const ref=kind==='date'
-      ?db.prepare('SELECT * FROM date_plans WHERE id=? AND couple_id=?').get(+body.ref_id,user.couple_id)
-      :db.prepare('SELECT * FROM goals WHERE id=? AND couple_id=?').get(+body.ref_id,user.couple_id);
+      ?db.prepare('SELECT * FROM date_plans WHERE id=? AND couple_id=?').get(body.ref_id,user.couple_id)
+      :db.prepare('SELECT * FROM goals WHERE id=? AND couple_id=?').get(body.ref_id,user.couple_id);
     if(!ref) return json(res,404,{error:(kind==='date'?'Date':'Goal')+' not found.'});
-    const amount=+body.amount; if(!(amount>0)||amount>1e9) return json(res,400,{error:'Enter the amount you are covering.'});
-    const currency=String(body.currency||user.currency||'NGN').toUpperCase();
+    if(kind==='goal'&&ref.done) return json(res,409,{error:'That goal is done — celebrate it instead.'});
+    if(typeof body.amount!=='number'||!Number.isFinite(body.amount)||body.amount<1||body.amount>1e9)
+      return json(res,400,{error:'Enter the amount you are covering (at least 1).'});
+    const amount=body.amount;
+    const currency=String(body.currency||(kind==='date'?ref.currency:user.currency)||'NGN').toUpperCase();
     if(!validCurrency(currency)) return json(res,400,{error:'Pick a valid currency code.'});
+    if(kind==='date'&&currency!==String(ref.currency||'NGN').toUpperCase())
+      return json(res,400,{error:'That date is budgeted in '+(ref.currency||'NGN')+' — pledge in the same currency.'});
     const id=db.prepare('INSERT INTO contributions(couple_id,payer_id,kind,ref_id,amount,currency,note) VALUES(?,?,?,?,?,?,?)')
       .run(user.couple_id,user.id,kind,ref.id,amount,currency,String(body.note||'').slice(0,200)||null).lastInsertRowid;
     return json(res,201,{contribution:db.prepare('SELECT * FROM contributions WHERE id=?').get(id),
@@ -742,6 +1092,9 @@ async function api(req,res,url){
     if(!row) return json(res,404,{error:'Pledge not found.'});
     if(!['pledged','settled'].includes(body.status))
       return json(res,400,{error:'Status can be pledged or settled.'});
+    if(row.payer_id!==user.id) return json(res,403,{error:'Only the person who pledged can mark it settled.'});
+    if(row.status==='settled'&&body.status==='pledged')
+      return json(res,409,{error:'A settled pledge cannot be unsettled.'});
     db.prepare('UPDATE contributions SET status=? WHERE id=?').run(body.status,row.id);
     return json(res,200,{contribution:db.prepare('SELECT * FROM contributions WHERE id=?').get(row.id)}); }
 
@@ -750,20 +1103,30 @@ async function api(req,res,url){
     // Same visibility rule as /api/premium: a pending surprise gift must not
     // leak through the recipient's export.
     const gifts=db.prepare('SELECT * FROM premium_gifts WHERE payer_id=? OR recipient_id=?').all(user.id,user.id)
-      .filter(g=>g.payer_id===user.id||g.status==='active'||g.reveal==='quiet');
+      .filter(g=>g.payer_id===user.id||
+        (user.couple_id&&g.couple_id===user.couple_id&&(g.status==='active'||g.reveal==='quiet')))
+      .map(g=>giftView(g,user)); // redacted view, never raw rows/messages
     const data={user:pubUser(user),exportedAt:new Date().toISOString(),
       answers:db.prepare('SELECT * FROM daily_answers WHERE user_id=?').all(user.id),
       goals:user.couple_id?db.prepare('SELECT * FROM goals WHERE couple_id=?').all(user.couple_id):[],
-      goalCheckins:db.prepare('SELECT * FROM goal_checkins WHERE user_id=?').all(user.id),
-      weeklyReviews:db.prepare('SELECT * FROM weekly_reviews WHERE user_id=?').all(user.id),
+      goalCheckins:user.couple_id
+        ?db.prepare(`SELECT gc.* FROM goal_checkins gc JOIN goals g ON g.id=gc.goal_id WHERE g.couple_id=?`).all(user.couple_id)
+        :db.prepare('SELECT * FROM goal_checkins WHERE user_id=?').all(user.id),
+      weeklyReviews:user.couple_id
+        ?db.prepare('SELECT * FROM weekly_reviews WHERE couple_id=?').all(user.couple_id)
+        :db.prepare('SELECT * FROM weekly_reviews WHERE user_id=?').all(user.id),
       dates:user.couple_id?db.prepare('SELECT * FROM date_plans WHERE couple_id=?').all(user.couple_id):[],
       letters:db.prepare('SELECT * FROM letters WHERE creator_id=?').all(user.id),
       letterAnswers:db.prepare(`SELECT la.* FROM letter_answers la JOIN letters l ON l.id=la.letter_id
         WHERE l.creator_id=?`).all(user.id),
       care:careView(user.id),
       premiumGifts:gifts,
-      contributions:db.prepare('SELECT * FROM contributions WHERE payer_id=?').all(user.id),
-      pushSubscriptions:db.prepare('SELECT endpoint,platform,created_at FROM push_subscriptions WHERE user_id=?').all(user.id),
+      contributions:user.couple_id
+        ?db.prepare('SELECT * FROM contributions WHERE couple_id=? OR payer_id=?').all(user.couple_id,user.id)
+        :db.prepare('SELECT * FROM contributions WHERE payer_id=?').all(user.id),
+      pushSubscriptions:db.prepare('SELECT id,platform,created_at FROM push_subscriptions WHERE user_id=?').all(user.id),
+      safetyReports:db.prepare('SELECT id,target_type,reason,details,status,created_at FROM reports WHERE reporter_id=?').all(user.id),
+      blocks:db.prepare('SELECT blocked_id,created_at FROM blocks WHERE blocker_id=?').all(user.id),
       memories:user.couple_id?db.prepare('SELECT * FROM memories WHERE couple_id=?').all(user.couple_id):[]};
     return json(res,200,data,{'Content-Disposition':'attachment; filename="ayanfe-export.json"'}); }
   if(p==='/api/account'&&m==='DELETE'){ if(!needAuth())return;
@@ -781,8 +1144,12 @@ async function api(req,res,url){
     db.prepare(`DELETE FROM letter_answers WHERE letter_id IN
       (SELECT id FROM letters WHERE creator_id=?)`).run(user.id);
     db.prepare('DELETE FROM letters WHERE creator_id=?').run(user.id);
-    db.prepare('DELETE FROM premium_gifts WHERE payer_id=? OR recipient_id=?').run(user.id,user.id);
+    db.prepare('DELETE FROM premium_gifts WHERE payer_id=?').run(user.id);
+    db.prepare('UPDATE premium_gifts SET recipient_id=NULL WHERE recipient_id=?').run(user.id);
     db.prepare('DELETE FROM contributions WHERE payer_id=?').run(user.id);
+    db.prepare('DELETE FROM blocks WHERE blocker_id=? OR blocked_id=?').run(user.id,user.id);
+    db.prepare('UPDATE reports SET reporter_id=NULL WHERE reporter_id=?').run(user.id);
+    db.prepare('UPDATE reports SET reported_user_id=NULL WHERE reported_user_id=?').run(user.id);
     db.prepare('DELETE FROM users WHERE id=?').run(user.id);
     res.setHeader('Set-Cookie',['ay_session=; Path=/; Max-Age=0','ay_csrf=; Path=/; Max-Age=0']);
     return json(res,200,{ok:true}); }
@@ -796,36 +1163,58 @@ const server=http.createServer(async(req,res)=>{
   try{
     const url=new URL(req.url,'http://x');
     if(url.pathname==='/healthz'){ try{ db.prepare('SELECT 1').get();
-        res.writeHead(200,{'Content-Type':'application/json'}); return res.end(JSON.stringify({ok:true,service:'ayanfe'})); }
+        res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store',...secHeaders()}); return res.end(JSON.stringify({ok:true,service:'ayanfe'})); }
       catch(e){ res.writeHead(503,{'Content-Type':'application/json'}); return res.end(JSON.stringify({ok:false})); } }
+    if(url.pathname==='/privacy'||url.pathname==='/terms'){
+      const page=url.pathname==='/privacy'
+        ?legalPage('PRIVACY-POLICY.md','Privacy Policy')
+        :legalPage('TERMS.md','Terms of Service');
+      if(!page){ res.writeHead(503,{'Content-Type':'text/html','Cache-Control':'no-store',...secHeaders()});
+        return res.end(letterError('Not available yet','This page is being prepared. Please try again soon.')); }
+      res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'public, max-age=3600',...secHeaders()});
+      return res.end(page); }
     const lm=url.pathname.match(/^\/l\/([\w-]+)(\/answer)?$/);
     if(lm){ const letter=db.prepare('SELECT * FROM letters WHERE slug=?').get(lm[1]);
-      const htmlHead={'Content-Type':'text/html',...SEC_HEADERS};
-      if(!letter){ res.writeHead(404,htmlHead); return res.end('<h1>This letter could not be found.</h1>'); }
+      const htmlHead={'Content-Type':'text/html','Cache-Control':'no-store',...secHeaders()};
+      if(!letter){ res.writeHead(404,htmlHead);
+        return res.end(letterError('This letter could not be found','The link may be mistyped, or the letter may have been deleted by its writer.')); }
+      if(letter.closed_at){ res.writeHead(410,htmlHead);
+        return res.end(letterError('This letter has been closed','Its writer closed it, so no new answers can be added. 💌')); }
       if(lm[2]&&req.method==='POST'){ const body=await readBody(req).catch(()=>({}));
-        const key='letter:'+(req.socket.remoteAddress||'')+':'+letter.slug;
+        const key='letter:'+clientIp(req)+':'+letter.slug;
         if(rateLimited(key,20,3600e3)){ res.writeHead(429,htmlHead);
-          return res.end('<h1>Too many answers — wait a little, love.</h1>'); }
+          return res.end(letterError('Too many answers','Wait a little, love, then try again.')); }
         noteAttempt(key);
         const qs=JSON.parse(letter.questions);
         const answers=qs.map((q,i)=>({q,a:String(body['a'+i]||'').trim().slice(0,2000)}));
         if(!answers.some(x=>x.a)){ res.writeHead(400,htmlHead);
-          return res.end('<h1>Write at least one answer before sealing it 💌</h1>'); }
+          return res.end(letterError('One answer is enough','Write at least one answer before sealing it — the rest can stay blank. 💌')); }
+        const fromName=String(body.from_name||'').trim().slice(0,60)||null;
+        const answersJson=JSON.stringify(answers);
+        // Double-submit guard: an identical answer set from the same name
+        // within 10 minutes is the same tap/retry, not a second answer.
+        const dup=db.prepare(`SELECT id FROM letter_answers WHERE letter_id=? AND answers=?
+          AND IFNULL(from_name,'')=IFNULL(?,'') AND created_at>datetime('now','-10 minutes')`)
+          .get(letter.id,answersJson,fromName);
+        if(dup){ res.writeHead(200,htmlHead); return res.end(letterPage(letter,true)); }
+        if(db.prepare('SELECT COUNT(*) n FROM letter_answers WHERE letter_id=?').get(letter.id).n>=100){
+          res.writeHead(429,htmlHead);
+          return res.end(letterError('This letter is full','It has received plenty of answers already. 💌')); }
         db.prepare('INSERT INTO letter_answers(letter_id,answers,from_name) VALUES(?,?,?)')
-          .run(letter.id,JSON.stringify(answers),String(body.from_name||'').slice(0,60)||null);
+          .run(letter.id,answersJson,fromName);
         res.writeHead(200,htmlHead); return res.end(letterPage(letter,true)); }
       res.writeHead(200,htmlHead); return res.end(letterPage(letter)); }
-    if(url.pathname.startsWith('/l/')){ res.writeHead(404,{'Content-Type':'text/html',...SEC_HEADERS});
-      return res.end('<h1>This letter could not be found.</h1>'); }
+    if(url.pathname.startsWith('/l/')){ res.writeHead(404,{'Content-Type':'text/html','Cache-Control':'no-store',...secHeaders()});
+      return res.end(letterError('This letter could not be found','The link may be mistyped, or the letter may have been deleted by its writer.')); }
     if(url.pathname.startsWith('/api/')) return await api(req,res,url);
     let file=url.pathname==='/'?'index.html':url.pathname.slice(1);
     if(!/^[\w./-]+$/.test(file)||file.includes('..')) file='index.html';
     const fp=path.join(PUB,file);
     if(fs.existsSync(fp)&&fs.statSync(fp).isFile()){
       res.writeHead(200,{'Content-Type':MIME[path.extname(fp)]||'application/octet-stream',
-        ...SEC_HEADERS,'Cache-Control':file==='sw.js'?'no-cache':'public, max-age=3600'});
+        ...secHeaders(),'Cache-Control':file==='sw.js'?'no-cache':'public, max-age=3600'});
       return res.end(fs.readFileSync(fp)); }
-    res.writeHead(200,{'Content-Type':'text/html',...SEC_HEADERS});
+    res.writeHead(200,{'Content-Type':'text/html',...secHeaders()});
     res.end(fs.readFileSync(path.join(PUB,'index.html')));
   }catch(e){ console.error(e); json(res,500,{error:'Something broke on our side.'}); }
 });

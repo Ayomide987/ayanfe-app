@@ -5,6 +5,7 @@ ENV NODE_ENV=production HOST=0.0.0.0 PORT=4173 DATA_DIR=/data
 COPY package.json server.js seed.js ./
 COPY lib ./lib
 COPY public ./public
+COPY legal ./legal
 RUN mkdir -p /data && chown -R node:node /app /data
 USER node
 VOLUME ["/data"]
