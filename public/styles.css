@@ -19,7 +19,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 #nav{position:fixed;bottom:0;left:0;right:0;background:#1e0a14ee;backdrop-filter:blur(8px);display:flex;justify-content:space-around;padding:10px 4px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #d9a44155;z-index:5}
 #nav button{background:none;margin:0;padding:6px 8px;font-size:12px;color:#f7ead9;opacity:.7}
 #nav button.on{opacity:1;color:#d9a441}
-#toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#fff8ec;color:#6d1f3c;padding:12px 20px;border-radius:999px;font-weight:600;box-shadow:0 10px 30px #0008;display:none;z-index:9;max-width:92vw;text-align:center}
+#toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#fff8ec;color:#6d1f3c;padding:12px 20px;border-radius:999px;font-weight:600;box-shadow:0 10px 30px #0008;display:block;visibility:hidden;opacity:0;transition:opacity .25s;z-index:9;max-width:92vw;text-align:center}
 /* Ludo board */
 .board{display:grid;grid-template-columns:repeat(15,1fr);gap:1px;background:#e3cdb4;border:3px solid #6d1f3c;border-radius:12px;overflow:hidden;aspect-ratio:1}
 .cell{background:#fffdf6;display:grid;place-items:center;font-size:11px;min-height:0;position:relative}
@@ -46,3 +46,46 @@ button.ghost-dark{background:transparent;color:#6d1f3c;border:1px solid #d9a441}
 .geo-opt{display:block;width:100%;text-align:left;background:#fff;color:#3d1428;border:1px solid #e3cdb4;border-radius:10px;padding:10px 12px;margin-top:6px;font:500 15px Outfit,sans-serif;cursor:pointer}
 .geo-opt:hover,.geo-opt:focus{border-color:#d9a441;background:#fff8ec}
 input:disabled{opacity:.55}
+/* Round-2 audit fixes */
+.gold{color:#7c5200} /* darker gold: readable on cream cards */
+.dark a{color:#eec26a}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.url,a{overflow-wrap:anywhere;word-break:break-word}
+button.linklike{background:none;color:#a63d5e;padding:0;margin:0;font:inherit;font-weight:600;text-decoration:underline;min-height:0}
+fieldset.plain{border:0;padding:0;margin:14px 0 0}fieldset.plain legend{font-weight:600;font-size:14px;padding:0}
+:focus-visible{outline:3px solid #d9a441;outline-offset:2px}
+h1:focus,h2:focus{outline:none}
+.goal-sides{display:flex;gap:14px;margin:10px 0}.goal-side{flex:1;min-width:0}
+.confirm-card{background:#fff;border:2px solid #d9a441;box-shadow:none}
+/* Nav: all seven tabs fit 320px, 52px+ targets */
+#nav{padding:0 2px env(safe-area-inset-bottom)}
+#nav button{flex:1 1 0;min-width:0;min-height:52px;padding:6px 1px;font-size:11px;white-space:nowrap;overflow:hidden}
+#nav button.on{color:#eec26a}
+/* Ludo pieces are real buttons; stacked pieces offset with a count badge */
+.board{overflow:visible}
+.cell{overflow:visible}
+button.piece{position:absolute;inset:4%;width:auto;height:auto;margin:0;padding:0;min-height:0;z-index:1}
+button.piece:disabled{opacity:1;cursor:default}
+button.piece.stacked{inset:16%;transform:translate(calc(var(--stack,0)*22%),calc(var(--stack,0)*-18%));z-index:calc(1 + var(--stack,0))}
+button.piece.legal{z-index:4}
+button.piece.legal::after{content:"";position:absolute;inset:-7px;border-radius:50%}
+.stack-badge{position:absolute;top:-7px;right:-7px;z-index:5;background:#6d1f3c;color:#f3d9a4;
+  border:1.5px solid #fff;border-radius:999px;font-size:10px;font-weight:700;line-height:1;padding:3px 5px;pointer-events:none}
+.legal-moves button{min-height:48px}
+@media (max-width:380px){
+  #app{padding:16px 8px 104px}
+  .card{padding:16px 12px}
+  h1{font-size:38px}
+  /* Board bleeds to the card edges so cells/pieces are as big as 320px allows */
+  .board{margin:0 -12px;border-left:0;border-right:0;border-radius:0}
+  .row{gap:8px}
+  button{padding:13px 14px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+  button.piece.legal{outline:3px solid #7c5200}
+}
+
+#nav button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;line-height:1.15}
+#nav button span:first-child{font-size:16px}
+@media (max-width:380px){#nav button{font-size:10px}}

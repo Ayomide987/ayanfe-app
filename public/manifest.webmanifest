@@ -1,1 +1,42 @@
-{"background_color":"#2b0f1c","display":"standalone","icons":[{"sizes":"any","src":"/icon.svg","type":"image/svg+xml"}],"name":"Ayanfe — for the one you chose","short_name":"Ayanfe","start_url":"/","theme_color":"#2b0f1c"}
+{
+  "background_color": "#2b0f1c",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "name": "Ayanfe \u2014 for the one you chose",
+  "short_name": "Ayanfe",
+  "start_url": "/",
+  "theme_color": "#2b0f1c",
+  "description": "A private home for two \u2014 for the one you chose.",
+  "id": "/",
+  "scope": "/",
+  "lang": "en",
+  "categories": [
+    "lifestyle",
+    "social"
+  ]
+}
