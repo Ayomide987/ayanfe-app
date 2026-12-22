@@ -3,8 +3,8 @@
 *Àyànfẹ́ — the one I specifically chose to love.* A private home for exactly two
 people, anywhere: daily question, goals, dates, shareable love letters, real
 two-phone Ludo, and period care she controls. Built from `../CONCEPT.md`.
-**Deploy-ready for testing (Alonge approved logo + test deploy, 21 Dec 2026).**
-Not deployed yet, no hosting bought, no payments faked. See Deploy below.
+**Live for testing on Render free (sleeps; ephemeral disk), version 1.0.2.**
+That testing deployment is not production hosting and must not hold real couples' data. No production VPS/domain has been bought yet, and no payments are faked. See Deploy below.
 
 ## Run it locally (2 minutes)
 
@@ -15,7 +15,7 @@ Requires Node ≥ 22 (uses built-in `node:sqlite` — **zero dependencies, no
 cd ~/workspace/ayanfe-couples-app/app
 npm run seed     # demo couple: Tunde (Lagos) + Amara (Toronto)
 npm start        # http://localhost:4173
-npm test         # 49 tests: Ludo + HTTP couple flow + gift webhook + location + audit + round-2 regressions
+npm test         # round-3 suite reported 107/107 on 22 Dec 2026; re-run after concurrent changes
 ```
 
 **Demo logins (local only):**
@@ -41,7 +41,7 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 - **Today** — daily question from a bank of **64** specific questions, dealt
   as a seeded permutation cycle per couple (no repeats until the bank is
   exhausted, then a fresh cycle); both must answer before either sees the
-  other's answer, and answers seal once both are in; streak counts
+  other's answer; answers remain editable after reveal; streak counts
   consecutive both-answered days.
 - **Goals** — all 10 categories (devotion optional, finance, career, health,
   home, family, communication, learning, travel, wedding prep), 14 templates,
@@ -72,16 +72,20 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   in), winner
   celebration letter with floating hearts, and **save to Memories**
   (`memories` table, `/api/memories`).
-- **Care** — log period start, cycle/period length, next-3 predictions
-  labelled *"estimate only, not medical/contraception advice"*. Sharing is
-  **private by default**; she chooses nothing / next date only / date +
-  gentle partner reminders. Partner endpoint enforces it server-side.
+- **Care** — explicit consent before the first period log; log period start,
+  cycle/period length, next-3 predictions labelled *"estimate only, not
+  medical/contraception advice"*. Sharing is **private by default**; she
+  chooses nothing / next date only / date + a gentle in-app partner prompt
+  (no push/email reminder is sent). She can delete individual logs or
+  withdraw consent and erase all Care data. Partner endpoint enforces the
+  sharing level server-side.
 - **Premium + pay for your partner** — ₦1,000/month, ₦10,000/year, "one pays,
   both unlock" (premium state is couple-wide). Checkout offers **Pay for us**
   or **Gift Premium to [partner's special name]** with gift message, surprise
   letter reveal (hidden from the recipient — existence included — until
   payment activates it; quiet pending gifts hide their message too) or quiet
-  unlock, exact expiry, and renewal owner (payer / none / partner only if
+  unlock, plan duration at checkout (exact expiry is shown after activation,
+  because paid periods can stack), and renewal owner (payer / none / partner only if
   the partner personally accepts takeover on an active gift — payer cannot
   assign it, partner is never charged for a gift, pay-for-us renewal stays
   with the payer). Cancel: pending cancels now, active runs to expiry with
@@ -90,8 +94,11 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   payer keeps solo Premium, the ex loses it, and a new partner never
   inherits an ex's payment; renewals stack, never downgrade. **Squad is
   stubbed cleanly**: checkout saves a `pending_payment` gift and returns
-  `501 not configured` until `SQUAD_SECRET_KEY` exists — nothing charged, no
-  fake Premium. The webhook verifies HMAC over the **raw body** and only
+  `501` even if `SQUAD_SECRET_KEY` exists, because checkout initiation is not
+  implemented — nothing charged, no fake Premium. Renewal choices currently
+  change a server flag only; no recurring processor charge/cancellation,
+  renewal reminder, receipt, or refund/chargeback entitlement revocation is
+  wired yet. The webhook verifies HMAC over the **raw body** and only
   activates on an exact success event with the exact kobo amount, NGN
   currency, matching metadata (when present) and a fresh provider
   reference; dissolved couples never activate (payload shape to re-verify
@@ -104,7 +111,8 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
   partners settle directly.
 - **Location picker (country → state/region → city)** — signup and profile
   pick country first, then state/region, then city, search-as-you-type over
-  an embedded dataset: **252 countries/territories, 3,803 states/regions,
+  an embedded dataset: **250 countries/territories served by the picker**
+  (252 source rows; dissolved AN/CS are dropped), **3,803 states/regions,
   34,514 cities/towns**, including **Nigeria complete — all 36 states + FCT,
   every state capital and 485 towns** (5–24 per state). Each place carries
   coordinates, IANA time zone and currency; distance is the real haversine
@@ -125,11 +133,21 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 - **PWA** — manifest, icon, service worker caching only the app shell (API and
   letters always hit the network), mobile-first plum/burgundy + cream + gold,
   Cormorant Garamond + Outfit.
-- **Privacy** — export my data (JSON download; gifts redacted through the
-  same view as the Premium tab, partner-shared check-ins/reviews/pledges
-  included, no raw push endpoints), delete account, unlink partner (typed
-  confirmations; outstanding invites and pending couple payments die with
-  the couple), city-level location only, no GPS.
+- **Safety + privacy** — report partner/content and block/unblock in-app
+  (blocking unlinks, deletes shared couple data and prevents reconnecting
+  until unblocked; per-item reporting exists for letter answers, but there
+  is no general content filter or admin report-review screen yet), export
+  my data (JSON download; gifts redacted through the same view as the
+  Premium tab, partner-shared check-ins/reviews/pledges included, no raw
+  push endpoints — extensive, but not yet every record; see
+  `../launch/AUDIT4-TRUTHFULNESS.md`), delete account, unlink partner
+  (typed confirmations; outstanding invites and pending couple payments
+  die with the couple), city-level location only, no GPS. `/privacy`,
+  `/terms`, `/support` and `/delete-account` routes exist; support/delete
+  still use a placeholder support email until the production domain/inboxes
+  are live, and the UI does not yet link directly to `/support` or
+  `/delete-account` or warn to export first / that deletion does not cancel
+  a store subscription.
 
 ## Honestly stubbed / not yet
 
@@ -183,7 +201,9 @@ watch the other update within ~3 seconds. To start fresh, delete `data/`.
 | `RESEND_API_KEY` / `BREVO_API_KEY` | Email provider key | — |
 | `EMAIL_FROM` | Verified sender address | — |
 | `FCM_PROJECT_ID` / `FCM_ACCESS_TOKEN` | Firebase push sending | — |
-| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Web push keys | — |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Web push keys (private key not read by code yet) | — |
+| `MAX_CONNECTIONS` / `HEADERS_TIMEOUT_MS` / `REQUEST_TIMEOUT_MS` / `BODY_TIMEOUT_MS` | HTTP server limits | 1000 / 30s / 120s / 60s |
+| `REGISTER_RATE_LIMIT` / `GEO_RATE_LIMIT` / `REPORT_RATE_LIMIT` | Rate limits (per IP/hr, per IP/5min, per user/hr) | 30 / 600 / 5 |
 
 ## Deploy
 
@@ -215,10 +235,45 @@ docker run -d --name ayanfe --restart unless-stopped \
 curl localhost:4173/healthz
 ```
 Put Caddy/Nginx with HTTPS in front (required for PWA install + Secure
-cookies; the app also trusts `x-forwarded-proto: https`). Back up the
-`/data` volume nightly and test a restore. Or without Docker: Node 22 +
-systemd/pm2, `DATA_DIR=/var/lib/ayanfe`, same reverse proxy.
-Later: Postgres swap (`lib/db.js`) when couples outgrow one SQLite file.
+cookies) and set `TRUST_PROXY=1` + `APP_ORIGIN=https://your-domain` — without
+`TRUST_PROXY` every user shares the proxy's rate-limit bucket, and without
+`APP_ORIGIN` password-reset mail is not sent. **Run exactly one instance**:
+SQLite is one file/one writer; a second instance gets its own divergent
+database. If you bind-mount a host directory instead of the named volume,
+`chown` it to the container's `node` user first or the app cannot open the DB.
+Or without Docker: Node 22 + systemd/pm2, `DATA_DIR=/var/lib/ayanfe`, same
+reverse proxy. Later: Postgres swap (`lib/db.js`) when couples outgrow one
+SQLite file.
+
+### Backups, restore, maintenance (do not skip)
+
+The DB runs in WAL mode: **never copy `ayanfe.db` alone** — recent data may
+live only in `ayanfe.db-wal` (even after a clean shutdown; the app does not
+checkpoint on exit). Use the scripts, which snapshot/verify/restore safely:
+
+```bash
+# Nightly backup (consistent VACUUM INTO snapshot + sha256 manifest, 0600),
+# keep 35 to match the privacy policy, then sync backups/ to ENCRYPTED
+# off-box storage — the script does not encrypt, and a backup contains
+# password hashes, letters and care data.
+15 3 * * * cd /app && DATA_DIR=/data node scripts/backup.js backup --keep 35
+# Nightly maintenance: retention purge (expired sessions/invites/resets,
+# reports >24mo — boot purge alone is not enough on a long-lived server),
+# ANALYZE stats, WAL checkpoint.
+30 3 * * * cd /app && DATA_DIR=/data node scripts/maintain.js
+node scripts/backup.js verify backups/ayanfe-backup-<stamp>.db
+# Restore: STOP the app first, then:
+node scripts/backup.js restore backups/ayanfe-backup-<stamp>.db --force
+```
+
+Restore clears sessions, reset tokens and unused invite codes (everyone logs
+in again). It also resurrects accounts/data deleted after the backup was
+taken — that is why backups are purged after 35 days (privacy policy §8).
+Test a restore into a scratch `DATA_DIR` before launch and quarterly after.
+First boot after an upgrade that adds indexes can take longer on a large DB
+(index builds run inside the boot transaction); watch `/healthz` rather than
+killing it. WAL `synchronous=NORMAL`: a power cut can lose the last commits
+but never corrupts the file — nightly backups bound the loss.
 
 **Before public launch:** Squad keys + sandbox test, domain/trademark/CAC
 checks, password-reset email, privacy policy + NDPA/GDPR basics, 18+ gate
@@ -234,6 +289,8 @@ lib/content.js     Questions, templates, date jar (legacy 32 cities, deprecated)
 lib/geo.js         Location picker: search/resolve/distance over data-geo/
 data-geo/          Embedded GeoNames extract (CC BY 4.0) + README
 scripts/build-geo.js  Rebuild data-geo/ from GeoNames dumps
+scripts/backup.js     Backup / verify / restore (VACUUM INTO + manifest)
+scripts/maintain.js   Retention purge + ANALYZE + WAL checkpoint (cron)
 public/            PWA shell: index.html, app.js (vanilla SPA), styles.css,
                    manifest.webmanifest, sw.js, icon.svg
 seed.js            Demo couple (lib/seed.js shared with SEED_DEMO boot seed)
@@ -243,12 +300,12 @@ test/              ludo + api (full HTTP flow) + gift-webhook + games + location
                    + audit (full functional audit, see ../launch/FUNCTIONAL-AUDIT.md)
 ```
 
-## Test results (22 Dec 2026, after round-2 audit fixes)
+## Test results (22 Dec 2026, round 3)
 
 ```
-ℹ tests 49 · pass 49 · fail 0
+107/107 pass (reported in ../launch/FUNCTIONAL-AUDIT.md)
 ```
-(40 before + 9 round-2 regression tests in `test/audit.test.js`: reset-link
+(Round 2 had reported 53/53. Earlier round-2 regression coverage included reset-link
 host poisoning/token invalidation, webhook raw-body/exact-success/kobo/
 metadata/unique-ref, premium payer-ownership across unlink/delete/new
 partner, gift seen/renewal status + export redaction, invite revocation +
@@ -257,6 +314,6 @@ daily answers, contribution/care/goal/review rules, push SSRF + creation
 caps, geo limits, no-store/HSTS, picker tz/currency ownership.)
 
 Also verified live by curl: seed → login → `/api/me` (Lagos–Toronto,
-8,926 km, 1,041 days together) → today's question → letter created, public
+8,932 km, 1,041 days together) → today's question → letter created, public
 page opened and answered without an account → premium checkout honest `501`
 → Ludo game created and rolled a 6 with legal moves returned.

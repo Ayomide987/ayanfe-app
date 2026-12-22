@@ -7,6 +7,9 @@ services:
     name: ayanfe-app
     runtime: node
     plan: free
+    # SQLite is single-writer/single-file: NEVER scale this past 1 instance
+    # or each instance gets its own divergent database.
+    numInstances: 1
     buildCommand: "true"          # zero dependencies, nothing to build
     startCommand: node server.js
     healthCheckPath: /healthz
@@ -17,10 +20,19 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
+      # Render is our own proxy: without TRUST_PROXY every user shares the
+      # proxy IP and one abuser rate-limits the whole service.
+      - key: TRUST_PROXY
+        value: "1"
       - key: DATA_DIR
         value: /tmp/ayanfe-data   # ephemeral on free tier — testing only
       - key: SEED_DEMO
-        value: "1"                # demo couple for testing; set 0 for real users
+        value: "1"                # demo couple, KNOWN passwords; set 0 for real users
+      # Password-reset links are built only from APP_ORIGIN (never Host):
+      # set it to this service's https URL in the dashboard, or reset mail
+      # is silently not sent. Example: https://ayanfe-app.onrender.com
+      - key: APP_ORIGIN
+        sync: false
       # Squad keys: add in Render dashboard later, never commit them.
       # - key: SQUAD_SECRET_KEY
       #   sync: false

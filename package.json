@@ -8,7 +8,7 @@
   "scripts": {
     "seed": "node seed.js",
     "start": "node server.js",
-    "test": "node --test test/ludo.test.js test/api.test.js test/gift-webhook.test.js test/games.test.js test/location.test.js test/audit.test.js test/audit3-backend.test.js test/audit3-frontend.test.js test/audit3-data.test.js test/audit3-integration.test.js"
+    "test": "node --test test/ludo.test.js test/api.test.js test/gift-webhook.test.js test/games.test.js test/location.test.js test/audit.test.js test/audit3-backend.test.js test/audit3-frontend.test.js test/audit3-data.test.js test/audit3-integration.test.js test/audit4-backend.test.js test/audit4-frontend.test.js test/audit4-data.test.js test/audit4-integration.test.js"
   },
-  "version": "1.0.2"
+  "version": "1.0.3"
 }
