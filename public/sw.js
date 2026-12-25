@@ -3,7 +3,7 @@
 // ONLY the allowlisted shell files are ever cached. API, letters, legal
 // pages and any URL with a query string (invite codes, password-reset
 // tokens) are always network and never touch Cache Storage.
-const CACHE='ayanfe-shell-v7-swr';
+const CACHE='ayanfe-shell-v8-swr';
 const SHELL=['/','/styles.css','/app.js','/manifest.webmanifest','/icon.svg','/icon-192.png','/icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys()

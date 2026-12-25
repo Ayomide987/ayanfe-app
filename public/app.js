@@ -88,6 +88,10 @@ const inviteParam=()=>(new URLSearchParams(location.search).get('invite')||'').s
 const stripInviteParam=()=>{ try{ const u=new URL(location.href);
   if(u.searchParams.has('invite')){ u.searchParams.delete('invite');
     history.replaceState(history.state,'',u.pathname+u.search); } }catch{} };
+const wantsEmailPrefs=()=>new URLSearchParams(location.search).get('email-preferences')==='1';
+const stripEmailPrefsParam=()=>{ try{ const u=new URL(location.href);
+  if(u.searchParams.has('email-preferences')){ u.searchParams.delete('email-preferences');
+    history.replaceState(history.state,'',u.pathname+u.search); } }catch{} };
 // Native shells (Android WebView / iOS WKWebView) have no web PushManager:
 // notifications there arrive with the launch push setup, so the button says
 // so honestly instead of pretending. Web keeps the real opt-in.
@@ -267,6 +271,10 @@ async function boot(){ const main=$('#app'); if(main) main.tabIndex=-1;
   finally{ clearTimeout(waking); }
   const tabParam=new URLSearchParams(location.search).get('tab');
   if(ME&&ME.user&&tabParam&&TAB_LABELS[tabParam]) TAB=tabParam;
+  // Every email footer links to /?email-preferences=1 (lib/email-templates.js).
+  // Logged in: land on Us and scroll to the card. Logged out: keep the param
+  // in the address bar so doAuth can honour it right after sign-in.
+  if(ME&&ME.user&&wantsEmailPrefs()){ TAB='us'; window._focusEmailPrefs=true; }
   try{ history.replaceState({tab:TAB},'',location.pathname+location.search); }catch{}
   render();
   try{ window.AyanfeNative&&window.AyanfeNative.onReady&&window.AyanfeNative.onReady(); }catch{} }
@@ -352,6 +360,10 @@ function authView(){ $('#nav').hidden=true;
   <p class="muted">Not listed? <button type="button" class="linklike" id="reg-manual-toggle" aria-expanded="false" aria-controls="reg-manual" onclick="toggleManual('reg')">Type your location manually</button> — any city, country, time zone and currency.</p>
   ${manualLocHtml('reg')}</div>
   <div id="ageRow"><label class="choice" for="ageConfirmed"><input type="checkbox" id="ageConfirmed" required> I confirm I am 18 or older</label>
+  <label class="choice pref" for="emailLifecycleOptIn"><input type="checkbox" id="emailLifecycleOptIn" aria-describedby="emailOptInDesc">
+  <span><b>Email me a gentle “we miss you” if our home goes quiet</b>
+  <span class="pref-desc" id="emailOptInDesc">Optional, and off unless you tick it. Account and payment email always sends;
+  daily-question and weekly-review reminders can be changed any time in Us → Email preferences. No spam, nothing sold.</span></span></label>
   <p class="muted">By creating an account you agree to our <a href="${legalUrl('/terms')}" target="_blank" rel="noopener">Terms of Service</a>
   and <a href="${legalUrl('/privacy')}" target="_blank" rel="noopener">Privacy Policy</a>.
   Support: <a href="mailto:support@ayanfe.app">support@ayanfe.app</a> (placeholder until the domain is live).</p></div>
@@ -393,10 +405,13 @@ window.doAuth=async()=>{ try{
       :'Pick your country, then state, then city — or type your location manually.');
     if(!$('#ageConfirmed').checked) throw new Error('Ayanfe is 18+ — please confirm your age.');
     if(!$('#name').value.trim()) throw new Error('Tell us your name, my love.');
-    await post('/api/register',{name:$('#name').value.trim(),email:$('#email').value.trim(),password:$('#password').value,ageConfirmed:true,...loc}); }
+    await post('/api/register',{name:$('#name').value.trim(),email:$('#email').value.trim(),password:$('#password').value,ageConfirmed:true,
+      emailLifecycleOptIn:$('#emailLifecycleOptIn')?.checked===true,...loc}); }
   else await post('/api/login',{email:$('#email').value.trim(),password:$('#password').value});
   ME=await api('/api/me');
   if(inviteParam()&&!ME.partner){ TAB='today'; } else stripInviteParam();
+  // Arrived from an email's "Manage email preferences" link while logged out.
+  if(wantsEmailPrefs()){ TAB='us'; window._focusEmailPrefs=true; }
   render(); }catch(e){ toast(e.message); } };
 
 const header=()=>`<div class="row" style="align-items:baseline"><h1 style="flex:2">Àyanfe</h1>
@@ -839,9 +854,10 @@ window.saveCare=async()=>{ const tab=TAB; try{ await api('/api/care/settings',{m
 // ---------- Us / Premium / privacy ----------
 async function usView(){ const u=ME.user; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Loading us…');
-  const [prem,safety]=await Promise.all([
+  const [prem,safety,myReports]=await Promise.all([
     ME.partner?api('/api/premium').catch(()=>({gifts:[]})):Promise.resolve({gifts:[]}),
-    api('/api/safety/blocks').catch(()=>({blocks:[]}))]);
+    api('/api/safety/blocks').catch(()=>({blocks:[]})),
+    api('/api/safety/reports').catch(()=>({reports:[]}))]);
   if(!isGen(gen))return;
   const reveal=prem.gifts.find(g=>g.forMe&&g.status==='active'&&g.reveal==='surprise'&&!g.seen);
   const giftRows=prem.gifts.map(g=>`<p class="muted">${g.mine?(g.kind==='gift'?`You gifted ${esc(g.recipientName||partnerName())}`:'You paid for us')
@@ -896,6 +912,8 @@ async function usView(){ const u=ME.user; const gen=GEN;
   ${legalLinksHtml}</div>`:'';
   const blockedRows=(safety.blocks||[]).map(b=>`<p class="muted">Blocked: <b>${esc(b.name||'Former partner')}</b>
     <button type="button" class="small" aria-label="Unblock ${esc(b.name||'former partner')}" onclick="unblockPartner(${Number(b.userId)})">Unblock</button></p>`).join('');
+  const reportRows=(myReports.reports||[]).map(r=>`<p class="muted">Report sent ${esc(fmtDate(r.created_at))}
+    · ${esc(String(r.reason||'').replace(/_/g,' '))} · <b>${esc(String(r.status||'open').replace(/_/g,' '))}</b></p>`).join('');
   const safetyHtml=`<div class="card"><h2>Safety</h2>
   ${ME.partner?`<p class="muted">If something feels wrong, you can report ${esc(partnerName())} or content they shared.
   Reports are stored for review and your partner is <b>not</b> notified. Reporting does not unlink you —
@@ -933,15 +951,18 @@ async function usView(){ const u=ME.user; const gen=GEN;
   <label for="reportDetails">Details</label>
   <textarea id="reportDetails" rows="3" maxlength="1000" autocapitalize="sentences" placeholder="What content, and where did you see it?"></textarea>
   <button type="submit" class="small">Send report</button></form>`}
+  ${reportRows?`<h3>Reports you have sent</h3>${reportRows}`:''}
   ${blockedRows}
   ${legalLinksHtml}</div>`;
+  const notificationsHtml=`<div class="card"><h2>Notifications 🔔</h2>
+  <p class="muted">Discreet by design: a notification only ever says “You have something from your love 💌” —
+  never the private words themselves, and never on show for anyone holding your phone.</p>
+  <div id="notifBox"><p class="muted" role="status" aria-live="polite">Checking this device…</p></div></div>`;
+  const emailPrefsHtml=`<div class="card" id="emailPrefsCard"><h2 id="emailPrefsTitle" tabindex="-1">Email preferences 💌</h2>
+  <p class="muted">For ${esc(u.email||'your email')}. Changes save straight away, one tap at a time.</p>
+  <div id="emailPrefsBox"><p class="muted" role="status">Loading your email choices…</p></div></div>`;
   const privacyHtml=`<div class="card"><h2>Privacy</h2>
   <p class="muted">City-level location only, no GPS tracking, care data private by default, nothing sold, no ads in your home. Place names from GeoNames (CC BY 4.0).</p>
-  ${isNativeShell()
-    ?`<button type="button" class="small" id="notifBtn" disabled>Notifications in the app — coming with launch setup 🔔</button>
-      <p class="muted">Push inside the installed app switches on when our launch notification setup is live.
-      Nothing is broken and there is nothing for you to do — discreet web notifications work in your browser meanwhile.</p>`
-    :`<button type="button" class="small" id="notifBtn" onclick="enableNotifications()">Turn on notifications 🔔</button>`}
   <form onsubmit="event.preventDefault();changePassword()">
   <label for="curPass">Current password</label><input id="curPass" type="password" autocomplete="current-password" required>
   <label for="newPass">New password</label><input id="newPass" type="password" autocomplete="new-password" minlength="8" required>
@@ -951,10 +972,19 @@ async function usView(){ const u=ME.user; const gen=GEN;
   <button type="button" class="small" onclick="deleteAccount()">Delete my account</button>
   <button type="button" class="small" onclick="logout()">Log out</button>
   ${legalLinksHtml}</div>`;
-  if(ME.partner){ $('#app').innerHTML=header()+profileHtml+premiumHtml+safetyHtml+privacyHtml; }
-  else { needPartner(); $('#app').innerHTML+='<div class="dark">'+profileHtml+safetyHtml+privacyHtml+'</div>'; }
+  if(ME.partner){ $('#app').innerHTML=header()+profileHtml+premiumHtml+notificationsHtml+emailPrefsHtml+safetyHtml+privacyHtml; }
+  else { needPartner(); $('#app').innerHTML+='<div class="dark">'+profileHtml+notificationsHtml+emailPrefsHtml+safetyHtml+privacyHtml+'</div>'; }
   initPicker('prof',u); if(u.customLocation) toggleManual('prof');
-  syncGiftFields(); updateNotifBtn(); focusHeading(true); }
+  syncGiftFields(); updateNotifBtn();
+  const prefsReady=loadEmailPrefs();
+  if(window._focusEmailPrefs){ window._focusEmailPrefs=false; stripEmailPrefsParam();
+    // Arrived from an email footer: take them to the card, not the top.
+    prefsReady.finally(()=>{ const card=$('#emailPrefsCard');
+      if(!card||TAB!=='us') return;
+      const reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+      card.scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});
+      $('#emailPrefsTitle')?.focus({preventScroll:true}); });
+  } else focusHeading(true); }
 window.changePassword=async()=>{ try{
   const d=await post('/api/password/change',{currentPassword:$('#curPass').value,newPassword:$('#newPass').value});
   toast(d.note||'Password changed ❤️'); $('#curPass').value=''; $('#newPass').value='';
@@ -964,18 +994,116 @@ window.clearCheckoutConfirm=()=>{ const box=$('#checkoutConfirm');
 window.syncGiftFields=()=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
   const el=$('#giftFields'); if(el) el.hidden=mode!=='gift';
   const box=$('#checkoutConfirm'); if(box) box.innerHTML=''; window._pendingCheckout=null; };
-async function updateNotifBtn(){ const btn=$('#notifBtn'); if(!btn)return;
-  if(isNativeShell()){ btn.textContent='Notifications in the app — coming with launch setup 🔔';
-    btn.disabled=true; return; }
+// ---------- Email preferences (GET/PUT /api/email/preferences) ----------
+// Categories mirror lib/email-automation.js: nudges on by default, lifecycle
+// and care opt-in only, transactional always (account/payment mail).
+const EMAIL_PREF_ROWS=[
+  ['nudges','Daily question & weekly review reminders',
+   'A gentle nudge when your love has answered and you have not, plus the weekly review. Quiet hours 22:00–08:00 your time, and every email has a one-click unsubscribe.'],
+  ['care','Care reminders',
+   'A discreet reminder to be extra gentle — only if your partner chose to share reminders in Care. Never includes dates or details.'],
+  ['lifecycle','“We miss you” email',
+   'An occasional gentle email if your home goes quiet for a while. Off unless you opt in here or ticked it at sign-up.']];
+function renderEmailPrefs(prefs,note){ const box=$('#emailPrefsBox'); if(!box)return;
+  box.innerHTML=`<fieldset class="plain"><legend class="sr-only">Choose which optional email Ayanfe sends you</legend>
+  ${EMAIL_PREF_ROWS.map(([key,title,desc])=>`<label class="choice pref" for="pref-${key}">
+    <input type="checkbox" id="pref-${key}" aria-describedby="pref-${key}-desc"
+      ${prefs[key]?'checked':''} onchange="saveEmailPref('${key}',this)">
+    <span><b>${esc(title)}</b><span class="pref-desc" id="pref-${key}-desc">${esc(desc)}</span></span></label>`).join('')}
+  </fieldset>
+  <p class="muted"><span class="pill">Always on</span> Account &amp; payment email — welcome, partner connected,
+  letter answers, gift/receipt, renewal/expiry and password reset. That is your account mail, so it cannot be switched off.</p>
+  <div class="row"><button type="button" class="small ghost-dark" onclick="turnOffAllEmail()">Turn off all optional email</button></div>
+  <p class="muted" id="emailPrefsStatus" role="status" aria-live="polite">${esc(note||'')}</p>`; }
+async function loadEmailPrefs(){ const box=$('#emailPrefsBox'); if(!box)return;
+  try{ const d=await api('/api/email/preferences');
+    if($('#emailPrefsBox')) renderEmailPrefs(d.preferences||{});
+  }catch(e){ const b=$('#emailPrefsBox'); if(!b)return;
+    b.innerHTML=`<p role="alert">${esc(e.message||'Your email choices did not load.')}</p>
+      <button type="button" class="small" onclick="loadEmailPrefs()">Try again</button>`; } }
+window.loadEmailPrefs=loadEmailPrefs;
+window.saveEmailPref=async(key,input)=>{ const want=input.checked;
+  const status=$('#emailPrefsStatus');
+  input.disabled=true; if(status)status.textContent='Saving…';
+  try{ const d=await api('/api/email/preferences',{method:'PUT',body:{[key]:want}});
+    // Server is the truth: re-render from its response, keep focus on the toggle.
+    renderEmailPrefs(d.preferences||{},'Saved ♥');
+    $('#pref-'+key)?.focus({preventScroll:true});
+  }catch(e){ input.checked=!want; input.disabled=false;
+    if(status)status.textContent='';
+    toast(e.message||'That did not save — your choice is unchanged.'); } };
+window.turnOffAllEmail=async()=>{ try{
+  const d=await api('/api/email/preferences',{method:'PUT',
+    body:{lifecycle:false,nudges:false,care:false}});
+  renderEmailPrefs(d.preferences||{},'All optional email is off. Account & payment email still sends.');
+  toast('Optional email off 💌');
+  }catch(e){ toast(e.message); } };
+
+// ---------- Push notifications ----------
+// Backend (checked): GET /api/push/config {configured,fcmConfigured,
+// vapidPublicKey}, POST/DELETE /api/push/subscribe, GET
+// /api/push/subscriptions (id/platform/created_at only — no endpoint, so
+// other devices can be counted but not revoked from here). Subscription
+// storage is live; web-push sending (RFC 8291) is not wired yet, so the
+// copy below never promises a notification will arrive today.
+const vapidKeyBytes=b64url=>{ const b64=b64url.replace(/-/g,'+').replace(/_/g,'/');
+  return Uint8Array.from(atob(b64+'='.repeat((4-b64.length%4)%4)),c=>c.charCodeAt(0)); };
+const subKeyMatches=(sub,vapidPublicKey)=>{ try{
+    const have=sub&&sub.options&&sub.options.applicationServerKey;
+    if(!have||!vapidPublicKey) return false;
+    const a=new Uint8Array(have), b=vapidKeyBytes(vapidPublicKey);
+    return a.length===b.length&&a.every((v,i)=>v===b[i]); }catch{ return false; } };
+async function pushDeviceCount(){ try{
+    const d=await api('/api/push/subscriptions');
+    return Array.isArray(d.subscriptions)?d.subscriptions.length:null;
+  }catch{ return null; } }
+async function updateNotifBtn(){ const box=$('#notifBox'); if(!box)return;
+  const set=html=>{ const b=$('#notifBox'); if(b)b.innerHTML=html; };
+  if(isNativeShell()){ set(`<button type="button" class="small" id="notifBtn" disabled>Notifications in the app — coming with launch setup 🔔</button>
+    <p class="muted" role="status">Push inside the installed app switches on when our launch notification setup is live.
+    Nothing is broken and there is nothing for you to do — email reminders below work meanwhile.</p>`); return; }
   if(!('Notification' in window)||!('serviceWorker' in navigator)||!('PushManager' in window)){
-    btn.textContent='Notifications need the installed app'; btn.disabled=true; return; }
+    set(`<button type="button" class="small" id="notifBtn" disabled>Notifications need the installed app</button>
+    <p class="muted" role="status">This browser cannot do push. Add Ayanfe to your Home Screen (or open the installed app),
+    then turn notifications on here. Email reminders below work meanwhile.</p>`); return; }
   if(Notification.permission==='denied'){
-    btn.textContent='Notifications blocked — allow them in browser settings 🔕'; btn.disabled=true; return; }
+    set(`<button type="button" class="small" id="notifBtn" disabled>Notifications blocked 🔕</button>
+    <p class="muted" role="status">Your browser is blocking Ayanfe notifications. Allow them in your browser/site settings,
+    then come back here. Email reminders below work meanwhile.</p>`); return; }
+  let cfg=null,sub=null;
   try{ const reg=await navigator.serviceWorker.ready;
-    const sub=await reg.pushManager.getSubscription();
-    if(sub&&Notification.permission==='granted'){ btn.textContent='Notifications on 🔔'; btn.disabled=true; return; }
-  }catch{}
-  btn.textContent='Turn on notifications 🔔'; btn.disabled=false; }
+    sub=await reg.pushManager.getSubscription(); }catch{}
+  try{ cfg=await api('/api/push/config'); }catch{}
+  if(sub&&Notification.permission==='granted'){
+    if(cfg&&cfg.vapidPublicKey&&!subKeyMatches(sub,cfg.vapidPublicKey)){
+      set(`<p role="status"><span class="pill">Needs a refresh</span></p>
+      <p class="muted" role="status">This device subscribed with an older key, so notifications cannot reach it.
+      Tap below to re-subscribe this device — no new permission prompt.</p>
+      <button type="button" class="small" id="notifBtn" onclick="enableNotifications()">Refresh notifications 🔔</button>
+      <button type="button" class="small ghost-dark" onclick="disableNotifications()">Turn off on this device</button>`);
+      return; }
+    // Self-heal once per session: the browser subscription exists but the
+    // server row may not (account switch on this device, restored backup).
+    // Re-registering is idempotent server-side. Only ever for a granted,
+    // already-subscribed device — never a silent new opt-in.
+    if(window._pushHealedFor!==sub.endpoint){ window._pushHealedFor=sub.endpoint;
+      try{ await post('/api/push/subscribe',{endpoint:sub.endpoint,keys:sub.toJSON().keys,platform:'web'}); }
+      catch{ window._pushHealedFor=null; } }
+    const n=await pushDeviceCount();
+    set(`<p role="status"><span class="pill">Notifications on for this device 🔔</span></p>
+    <p class="muted" role="status">Your subscription is saved${n!=null?` — ${n} device${n===1?'':'s'} subscribed in total`:''}.
+    Discreet notifications switch on with our launch sending setup; until then nothing is sent and nothing is faked.
+    ${n!=null&&n>1?'To turn off another device, open Ayanfe on that device and turn it off there.':''}</p>
+    <button type="button" class="small ghost-dark" id="notifBtn" onclick="disableNotifications()">Turn off on this device</button>`);
+    return; }
+  if(cfg&&!cfg.vapidPublicKey){
+    const n=await pushDeviceCount();
+    set(`<button type="button" class="small" id="notifBtn" disabled>Notifications coming soon 🔔</button>
+    <p class="muted" role="status">Push is being wired up — your home is saved and there is nothing for you to do yet.
+    ${n?`You already have ${n} device${n===1?'':'s'} subscribed from before. `:''}Email reminders below work meanwhile.</p>`);
+    return; }
+  set(`<button type="button" class="small" id="notifBtn" onclick="enableNotifications()">Turn on notifications 🔔</button>
+  <p class="muted" role="status">One tap, this device only. You can turn it off here any time.</p>`); }
 window.saveProfile=async()=>{ const tab=TAB; try{
   if(!$('#pname').value.trim()) throw new Error('Your name cannot be blank, my love.');
   let loc=readLoc('prof');
@@ -1019,6 +1147,9 @@ window.confirmCheckout=async()=>{ const c=window._pendingCheckout; if(!c||window
   window._checkoutBusy=true;
   document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=true);
   try{ const d=await post('/api/premium/checkout',c);
+    if(d.checkoutUrl&&/^https:\/\//.test(d.checkoutUrl)){
+      toast(d.note||'Taking you to secure checkout ♥');
+      window.location.href=d.checkoutUrl; return; }
     toast(d.note||'Premium is on its way ♥'); ME=await api('/api/me'); renderIfTab(tab); }
   catch(e){ // Keep every field exactly as typed — no re-render on error.
     toast(friendlyError(e.message));
@@ -1075,23 +1206,48 @@ window.logout=async()=>{ try{ await post('/api/logout'); }
   catch{ toast('Could not log out — check your connection and try again. You are still signed in.');
     return; }
   location.reload(); };
-// Push: subscription is stored server-side now; sending switches on when
-// FCM/VAPID keys land in launch week (server says so honestly via config).
-window.enableNotifications=async()=>{ try{
+// Push: subscription is stored server-side now; web sending switches on
+// with the launch setup (lib/push.js) — copy stays honest about that.
+window.enableNotifications=async()=>{ let created=null; try{
   if(isNativeShell()) return toast('Notifications inside the app switch on with our launch setup — nothing for you to do yet.');
   if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window))
     return toast('Notifications need the installed app on this device.');
   const cfg=await api('/api/push/config');
   if(!cfg.vapidPublicKey) return toast('Notifications are being wired up — your home is saved, nothing to do yet.');
   const perm=await Notification.requestPermission();
-  if(perm!=='granted') return toast('No problem — notifications stay off.');
+  if(perm!=='granted'){ toast('No problem — notifications stay off.'); updateNotifBtn(); return; }
   const reg=await navigator.serviceWorker.ready;
-  const b64=cfg.vapidPublicKey.replace(/-/g,'+').replace(/_/g,'/');
-  const key=Uint8Array.from(atob(b64+'='.repeat((4-b64.length%4)%4)),
-    c=>c.charCodeAt(0));
-  const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+  let sub=await reg.pushManager.getSubscription();
+  if(sub&&!subKeyMatches(sub,cfg.vapidPublicKey)){
+    // Key rotated: subscribing over a stale-key subscription throws, so
+    // drop it first (permission is already granted, no new prompt).
+    await sub.unsubscribe().catch(()=>{}); sub=null; }
+  if(!sub){ sub=await reg.pushManager.subscribe(
+      {userVisibleOnly:true,applicationServerKey:vapidKeyBytes(cfg.vapidPublicKey)});
+    created=sub; }
   await post('/api/push/subscribe',{endpoint:sub.endpoint,keys:sub.toJSON().keys,platform:'web'});
-  toast('Notifications on 🔔 Discreet ones: “You have something from your love.”');
+  window._pushHealedFor=sub.endpoint;
+  toast('Notifications saved for this device 🔔 Discreet ones only — they start arriving when launch sending switches on.');
+  updateNotifBtn();
+  }catch(e){
+    // Server never stored it: undo a brand-new browser subscription so the
+    // device and the server cannot disagree about "on".
+    if(created) await created.unsubscribe().catch(()=>{});
+    toast(friendlyError(e.message)); updateNotifBtn(); } };
+window.disableNotifications=async()=>{ try{
+  if(!('serviceWorker' in navigator)||!('PushManager' in window))
+    return toast('Notifications are not available on this device.');
+  const reg=await navigator.serviceWorker.ready;
+  const sub=await reg.pushManager.getSubscription();
+  if(!sub){ toast('Notifications are already off on this device.'); updateNotifBtn(); return; }
+  const endpoint=sub.endpoint;
+  // Local first: if the server call then fails, the dead endpoint can never
+  // be resurrected by the self-heal in updateNotifBtn.
+  await sub.unsubscribe();
+  window._pushHealedFor=null;
+  try{ await api('/api/push/subscribe',{method:'DELETE',body:{endpoint}});
+    toast('Notifications off on this device 🔕 Email choices below are unchanged.');
+  }catch(e){ toast('Off on this device 🔕 We could not reach the server to tidy its record — the subscription itself is gone.'); }
   updateNotifBtn();
   }catch(e){ toast(friendlyError(e.message)); updateNotifBtn(); } };
 
@@ -1112,7 +1268,8 @@ function once(key,fn){ return (...args)=>{ const k=key+':'+(args[0]??'');
  'answerToday','addGoal','checkin','doneGoal','weeklyReview','addDate','deleteDate',
  'contribute','makeLetter','closeLetter','reopenLetter','deleteLetter','deleteLetterAnswer','reportContent','changePassword','logCare','deleteCareLog','deleteAllCare','saveCare','saveProfile',
  'cancelGift','seenGift','takeOverRenewal','unlink','submitReport','blockPartner',
- 'unblockPartner','deleteAccount','logout','enableNotifications','saveGameMemory','exportData',
+ 'unblockPartner','deleteAccount','logout','enableNotifications','disableNotifications','saveGameMemory','exportData',
+ 'saveEmailPref','turnOffAllEmail','loadEmailPrefs',
  'shakeJar'].forEach(n=>{ if(typeof window[n]==='function'){
    const f=window[n]; window[n]=once(n,(...a)=>f(...a)); } });
 

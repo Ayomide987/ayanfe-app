@@ -167,3 +167,15 @@ button{font-family:Outfit,system-ui,sans-serif}
   .row.chips{flex-direction:row;flex-wrap:wrap}
   .row.chips>*{width:auto}
 }
+
+/* Email preferences + signup opt-in: native checkboxes (clear to assistive
+   tech), plum accent, description under the title inside the choice row */
+.choice.pref{align-items:flex-start;margin-top:10px;cursor:pointer}
+.choice.pref input{flex:0 0 auto;width:22px;height:22px;margin-top:2px;accent-color:#6d1f3c}
+.choice input[type="checkbox"],.choice input[type="radio"]{accent-color:#6d1f3c}
+.pref-desc{display:block;font-weight:400;font-size:14px;opacity:.78;margin-top:3px;line-height:1.45}
+#emailPrefsCard{scroll-margin-top:16px}
+#emailPrefsTitle:focus{outline:3px solid #d9a441;outline-offset:2px;box-shadow:0 0 0 6px #6d1f3c}
+@media (forced-colors:active){
+  .choice.pref input{forced-color-adjust:auto}
+}
