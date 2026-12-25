@@ -4,7 +4,10 @@ const { openDb } = require('./lib/db');
 const Ludo = require('./lib/ludo');
 const C = require('./lib/content');
 const mailer = require('./lib/mailer');
+const emailAuto = require('./lib/email-automation'); // consent/dedupe/triggers/scheduler
 const push = require('./lib/push');
+const Squad = require('./lib/squad'); // documented Squad payloads + checkout initiate
+const pendingGifts = require('./lib/pending-gifts'); // unpaid-checkout expiry job
 const Geo = require('./lib/geo'); // country -> state -> city picker dataset (GeoNames, CC BY 4.0)
 
 const PORT = (()=>{ const raw=process.env.PORT; if(raw===undefined||raw==='') return 4173;
@@ -24,6 +27,14 @@ try{ const st=fs.existsSync(DB_FILE)&&fs.statSync(DB_FILE);
 if (process.env.DATABASE_URL && !process.env.DB_FILE)
   console.warn('[ayanfe] DATABASE_URL set: this MVP build runs SQLite; see README for the Postgres swap. Continuing with SQLite file.');
 const db = openDb(DB_FILE);
+// Pending-gift expiry job: boot + hourly, so a long-lived server expires
+// stale unpaid checkouts even if the maintain.js cron is never scheduled.
+// Lazy expiry before premium reads/writes (below) covers the gaps.
+const runGiftExpiry=()=>{ try{ const n=pendingGifts.expirePendingGifts(db);
+  if(n) console.log(`[ayanfe] expired ${n} stale pending gift(s)`); }
+  catch(e){ console.error('[ayanfe] pending-gift expiry failed:',e.message); } };
+runGiftExpiry();
+setInterval(runGiftExpiry,3600e3).unref?.();
 if (process.env.SEED_DEMO === '1') {
   try { if (require('./lib/seed').seedDemo(db)) console.log('[ayanfe] demo couple seeded (SEED_DEMO=1)'); }
   catch (e) { console.error('[ayanfe] demo seed failed:', e.message); }
@@ -556,7 +567,12 @@ async function api(req,res,url){
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(email,name,hashPass(password),loc.city,loc.region,loc.state,loc.country,loc.countryCode,loc.tz,loc.lat,loc.lon,loc.currency,loc.geoId,loc.source,
         new Date().toISOString());
+      // Email consent defaults: lifecycle ONLY on explicit opt-in checkbox,
+      // nudges on, care off (lib/email-automation.js documents why).
+      emailAuto.ensurePrefs(db,r.lastInsertRowid,
+        {lifecycleOptIn:body.emailLifecycleOptIn===true||body.email_lifecycle_opt_in===true});
       startSession(res,r.lastInsertRowid,req); return r.lastInsertRowid; });
+      emailAuto.fire(emailAuto.onRegister(db,uid)); // welcome, fire-and-forget
       return json(res,201,{user:pubUser(db.prepare('SELECT * FROM users WHERE id=?').get(uid))});
     }catch(e){ if(/UNIQUE/.test(e.message)) return json(res,409,{error:'That email already has an account — log in.'}); throw e; } }
 
@@ -657,15 +673,34 @@ async function api(req,res,url){
   if(p==='/api/push/config'&&m==='GET'){ if(!needAuth())return;
     return json(res,200,push.publicConfig()); }
   if(p==='/api/push/subscriptions'&&m==='GET'){ if(!needAuth())return;
-    return json(res,200,{subscriptions:db.prepare(
-      'SELECT id,platform,created_at FROM push_subscriptions WHERE user_id=?').all(user.id)}); }
+    // Never echo the full endpoint/token back (it is a bearer-ish device
+    // address); host + hasKeys is enough to recognise a device.
+    const subs=db.prepare(
+      'SELECT id,platform,endpoint,keys_json,created_at FROM push_subscriptions WHERE user_id=? ORDER BY id')
+      .all(user.id).map(r=>{ let host=null;
+        if(r.platform==='web'){ try{ host=new URL(r.endpoint).hostname; }catch{} }
+        return {id:r.id,platform:r.platform,endpointHost:host,
+          hasKeys:!!r.keys_json,created_at:r.created_at}; });
+    return json(res,200,{subscriptions:subs,configured:push.configured()}); }
+  const pushSubMatch=p.match(/^\/api\/push\/subscriptions\/(\d{1,15})$/);
+  if(pushSubMatch&&m==='DELETE'){ if(!needAuth())return;
+    // Remove another device by id (own rows only; a foreign id is a 404,
+    // not an oracle). Endpoint-based DELETE below stays for the device
+    // that holds the subscription itself.
+    const del=db.prepare('DELETE FROM push_subscriptions WHERE id=? AND user_id=?')
+      .run(+pushSubMatch[1],user.id);
+    if(!del.changes) return json(res,404,{error:'That device is not subscribed.'});
+    return json(res,200,{ok:true,removed:del.changes}); }
   if(p==='/api/push/subscribe'&&(m==='POST'||m==='DELETE')){ if(!needAuth())return;
     const endpoint=typeof body.endpoint==='string'?body.endpoint.trim():'';
     if(body.platform!==undefined&&!['web','fcm','apns'].includes(body.platform))
       return json(res,400,{error:'That push endpoint does not look right.'});
     const platform=body.platform||'web';
-    if(m==='DELETE'){ db.prepare('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?')
-        .run(user.id,endpoint); return json(res,200,{ok:true}); }
+    if(m==='DELETE'){ if(!endpoint)
+        return json(res,400,{error:'That push endpoint does not look right.'});
+      const del=db.prepare('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?')
+        .run(user.id,endpoint);
+      return json(res,200,{ok:true,removed:del.changes}); }
     let valid=false;
     if(platform==='web'){ try{ const u=new URL(endpoint);
         const host=u.hostname.toLowerCase();
@@ -699,10 +734,38 @@ async function api(req,res,url){
       db.prepare(`INSERT INTO push_subscriptions(user_id,endpoint,keys_json,platform) VALUES(?,?,?,?)
         ON CONFLICT(user_id,endpoint) DO UPDATE SET keys_json=excluded.keys_json,platform=excluded.platform`)
         .run(user.id,endpoint,keysJson,platform);
-      return 'ok'; });
+      return db.prepare('SELECT id FROM push_subscriptions WHERE user_id=? AND endpoint=?')
+        .get(user.id,endpoint).id; });
     if(outcome==='cap')
       return json(res,429,{error:'Too many devices subscribed — remove an old one first.'});
-    return json(res,201,{ok:true,configured:push.configured()}); }
+    return json(res,201,{ok:true,configured:push.configured(),
+      subscription:{id:outcome,platform}}); }
+
+  // --- email preferences (consent by category; transactional always) ---
+  if(p==='/api/email/preferences'&&m==='GET'){ if(!needAuth())return;
+    return json(res,200,{preferences:emailAuto.getPrefs(db,user.id),transactional:true,
+      categories:emailAuto.CATEGORY_INFO,
+      note:'Transactional email (welcome, partner connected, letter answers, gift/receipt, renewal/expiry, password reset) always sends — it is your account and payment mail. Lifecycle (win-back) is opt-in only; nudges (daily question, weekly review) can be turned off any time; Care reminders need your opt-in here plus your partner sharing them.'}); }
+  if(p==='/api/email/preferences'&&(m==='PUT'||m==='PATCH')){ if(!needAuth())return;
+    // Unknown keys (incl. transactional:false) are a 400, never silently
+    // dropped — the user must not believe mail was turned off when it was not.
+    if(!body||typeof body!=='object'||Array.isArray(body))
+      return json(res,400,{error:'Send lifecycle, nudges and/or care as true or false.'});
+    for(const k of Object.keys(body))
+      if(!emailAuto.CATEGORIES.includes(k))
+        return json(res,400,{error:k==='transactional'
+          ?'Transactional email (account and payment mail) always sends and cannot be turned off.'
+          :`Unknown email preference "${k}". Send lifecycle, nudges and/or care.`});
+    const partial={};
+    for(const k of emailAuto.CATEGORIES){
+      if(body[k]===undefined) continue;
+      if(typeof body[k]!=='boolean')
+        return json(res,400,{error:`${k} must be true or false.`});
+      partial[k]=body[k]; }
+    if(!Object.keys(partial).length)
+      return json(res,400,{error:'Send lifecycle, nudges and/or care as true or false.'});
+    return json(res,200,{preferences:emailAuto.setPrefs(db,user.id,partial),transactional:true,
+      categories:emailAuto.CATEGORY_INFO}); }
 
   if(p==='/api/me'&&m==='GET'){ if(!user) return json(res,200,{user:null});
     const partner=partnerOf(user);
@@ -787,6 +850,8 @@ async function api(req,res,url){
     catch(e){ if(e.code!=='ACCEPT_RACED') throw e; }
     if(!claimed){ noteAttempt(key);
       return json(res,404,{error:'That invite code is not valid (or already used or expired).'}); }
+    const meNow=db.prepare('SELECT couple_id FROM users WHERE id=?').get(user.id);
+    emailAuto.fire(emailAuto.onPartnerConnected(db,user.id,other.id,meNow?.couple_id));
     return json(res,200,{ok:true,partner:pubPartner(other)}); }
   if(p==='/api/couple'&&m==='PATCH'){ if(!needCouple())return;
     // Missing field is not "clear it": PATCH {} used to wipe the start date.
@@ -1349,7 +1414,7 @@ async function api(req,res,url){
   // Squad stubbed cleanly, NO fake success. In-app store builds must use Play
   // Billing / Apple IAP for in-app purchase; gift checkout runs on web (Squad
   // in Nigeria) inside store rules — no steering/loophole copy in store apps.
-  const giftExpired=g=>g.status==='active'&&g.expires_at&&g.expires_at<=new Date().toISOString();
+  const giftExpired=g=>g.status==='expired'||(g.status==='active'&&g.expires_at&&g.expires_at<=new Date().toISOString());
   const giftView=(g,viewer)=>{ const payer=db.prepare('SELECT name,special_name FROM users WHERE id=?').get(g.payer_id);
     const recip=g.recipient_id?db.prepare('SELECT name,special_name FROM users WHERE id=?').get(g.recipient_id):null;
     return {id:g.id,kind:g.kind,plan:g.plan,amount:g.amount,currency:g.currency,
@@ -1361,7 +1426,7 @@ async function api(req,res,url){
       seen:!!g.seen_at,createdAt:g.created_at,
       payerName:payer?.special_name||payer?.name||null,recipientName:recip?.special_name||recip?.name||null,
       mine:g.payer_id===viewer.id,forMe:g.recipient_id===viewer.id}; };
-  if(p==='/api/premium'&&m==='GET'){ if(!needAuth())return;
+  if(p==='/api/premium'&&m==='GET'){ if(!needAuth())return; runGiftExpiry();
     const all=db.prepare('SELECT * FROM premium_gifts WHERE payer_id=? OR recipient_id=? ORDER BY id DESC LIMIT 100').all(user.id,user.id);
     // A pending surprise stays hidden from the recipient until payment activates it.
     const visible=all.filter(g=>g.payer_id===user.id||
@@ -1395,6 +1460,7 @@ async function api(req,res,url){
     // when the recipient personally accepts via the renewal endpoint.
     if(renewal==='partner') renewal='partner_pending';
     const message=cleanOrNull(body.message,500,{multiline:true});
+    runGiftExpiry(); // stale pendings must not eat the cap below
     const gift=tx(()=>{ // couple re-verified + pending cap + insert atomically
       const me=db.prepare('SELECT couple_id FROM users WHERE id=?').get(user.id);
       if(!me) return 'gone';
@@ -1413,16 +1479,31 @@ async function api(req,res,url){
     if(gift==='gone') return json(res,409,{error:'Connect with your partner first, then you can gift them Premium.'});
     if(!gift) return json(res,429,{error:'Too many unpaid checkouts waiting — cancel one first.'});
     if(!process.env.SQUAD_SECRET_KEY) return json(res,501,{error:'Payments are not configured yet (SQUAD_SECRET_KEY missing). Nothing was charged and Premium is not active yet — your '+(mode==='gift'?'gift':'payment')+' is saved as pending.',configured:false,gift:giftView(gift,user)});
-    // Real Squad init goes here once keys exist (POST https://api-d.squadco.com/transaction/initiate
-    // with Bearer SQUAD_SECRET_KEY, amount in kobo: monthly 100000, yearly 1000000,
-    // metadata {gift_id, payer_id, recipient_id, plan} so the webhook can activate both partners).
-    return json(res,501,{error:'Squad keys present but checkout wiring is pending verification against Squad docs/sandbox. Nothing was charged.',configured:true,gift:giftView(gift,user)}); }
+    // Squad checkout: our transaction_ref is stored on the gift row BEFORE
+    // initiating, so the webhook matches this gift even if the initiate
+    // response is lost. Amount in kobo (₦1,000=100000, ₦10,000=1000000),
+    // pass_charge false (customer pays exactly the plan price). Redirect /
+    // callback NEVER unlocks Premium — only the verified webhook does.
+    const txRef='ayanfe-'+gift.id+'-'+crypto.randomBytes(8).toString('hex');
+    db.prepare('UPDATE premium_gifts SET provider_ref=? WHERE id=? AND provider_ref IS NULL')
+      .run(txRef,gift.id);
+    const origin=appOrigin();
+    const init=await Squad.initiateCheckout({secret:process.env.SQUAD_SECRET_KEY,
+      amountKobo:plan.amount*100,email:user.email,customerName:user.name,
+      transactionRef:txRef,callbackUrl:origin?origin+'/?premium=return':undefined,
+      meta:{gift_id:gift.id,payer_id:user.id,
+        recipient_id:gift.recipient_id||0,plan:plan.id,couple_id:gift.couple_id||0}});
+    if(!init.checkoutUrl) return json(res,502,{error:'Checkout could not start just now — nothing was charged. Please try again in a little while.',
+      configured:true,gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(gift.id),user)});
+    return json(res,200,{checkoutUrl:init.checkoutUrl,configured:true,
+      note:'Taking you to secure checkout ♥ Premium unlocks when payment confirms.',
+      gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(gift.id),user)}); }
   const giftMatch=p.match(/^\/api\/premium\/gifts\/(\d{1,15})\/(cancel|seen|renewal)$/);
   if(giftMatch&&m==='POST'){ if(!needAuth())return;
     // Whole read-check-write in one transaction: a cancel racing the
     // payment webhook must not cancel a gift that just activated (or
     // resurrect one that just cancelled) from a stale snapshot.
-    const outcome=tx(()=>{
+    const outcome=tx(()=>{ pendingGifts.expirePendingGifts(db);
       const g=db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(+giftMatch[1]);
       if(!g||(g.payer_id!==user.id&&g.recipient_id!==user.id)) return {code:404,error:'Gift not found.'};
       const isRecipient=g.recipient_id===user.id&&g.payer_id!==user.id;
@@ -1462,81 +1543,157 @@ async function api(req,res,url){
       return {code:200,gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)}; });
     if(outcome.code!==200) return json(res,outcome.code,{error:outcome.error});
     return json(res,200,{gift:outcome.gift}); }
+  // One activation/revocation path for BOTH the signed webhook and the
+  // verify-poll fallback, so the fallback can never be weaker than the
+  // webhook: same amount/currency/meta/ref/couple checks, exactly-once
+  // claim, refund revocation. Everything is re-read inside the
+  // transaction: gift state, couple state, reference reuse, stacking base.
+  const applySquadEvent=(ev,expectedGiftId=null)=>{
+    const meta=ev.meta||{}, metaId=Squad.metaId;
+    const giftId=metaId(meta.gift_id);
+    try{ return tx(()=>{
+    // Locate by meta gift_id, else by the refs we stored at checkout /
+    // activation (refund events may carry no meta).
+    let g=giftId?db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(giftId):null;
+    if(!g&&ev.ref) g=db.prepare('SELECT * FROM premium_gifts WHERE provider_ref=?').get(ev.ref);
+    if(!g&&ev.gatewayRef) g=db.prepare('SELECT * FROM premium_gifts WHERE gateway_ref=?').get(ev.gatewayRef);
+    if(!g) return {note:'No gift matched this event.'};
+    if(expectedGiftId&&g.id!==expectedGiftId) return {note:'Gift mismatch.'};
+    // Refs, when both sides have them, must agree — a webhook naming
+    // gift A with gift B's reference activates/revokes nothing.
+    if(ev.ref&&g.provider_ref&&ev.ref!==g.provider_ref) return {note:'Reference mismatch.'};
+    if(ev.gatewayRef&&g.gateway_ref&&ev.gatewayRef!==g.gateway_ref) return {note:'Gateway reference mismatch.'};
+    if(ev.kind==='refund'||ev.kind==='chargeback'){
+      if(g.status==='refunded'||g.status==='chargeback')
+        return {note:'Already revoked — duplicate event ignored.',revoked:false};
+      if(g.status!=='active') return {note:'Gift is not active; nothing to revoke.'};
+      // Partial refund does not strip the whole period automatically —
+      // support handles it manually (Terms §5). Full/absent amount revokes.
+      if(ev.amount!==null&&ev.amount<g.amount*100)
+        return {note:'Partial refund recorded for manual handling; Premium unchanged.'};
+      if(ev.currency&&ev.currency!=='NGN') return {note:'Currency mismatch.'};
+      db.prepare("UPDATE premium_gifts SET status=?,renewal='none',refunded_at=CURRENT_TIMESTAMP,gateway_ref=COALESCE(gateway_ref,?) WHERE id=? AND status='active'")
+        .run(ev.kind==='chargeback'?'chargeback':'refunded',ev.gatewayRef||null,g.id);
+      // Recompute the payer's owned entitlement from REMAINING active
+      // gifts — never blindly subtract (stacked periods stay correct).
+      if(g.payer_id){
+        const left=db.prepare("SELECT MAX(expires_at) e FROM premium_gifts WHERE payer_id=? AND status='active'").get(g.payer_id);
+        db.prepare('UPDATE users SET premium_until=? WHERE id=?').run(left?.e||null,g.payer_id); }
+      return {revoked:true,giftId:g.id,kind:ev.kind}; }
+    // --- success: activate exactly once. 'expired' is only our own
+    // housekeeping for stale unpaid checkouts (lib/pending-gifts.js):
+    // proven payment still activates it. Cancelled/refunded/chargeback
+    // are terminal and never resurrect. ---
+    if(!['pending_payment','expired'].includes(g.status))
+      return {note:'Gift is not pending (duplicate, cancelled or already settled).'};
+    if(ev.amount===null||ev.amount!==g.amount*100) return {note:'Amount mismatch (kobo).'};
+    if(ev.currency!=='NGN') return {note:'Currency mismatch.'};
+    if(meta.payer_id!==undefined&&metaId(meta.payer_id)!==g.payer_id) return {note:'Payer mismatch.'};
+    if(meta.recipient_id!==undefined&&metaId(meta.recipient_id)!==(g.recipient_id||null)&&
+       !(metaId(meta.recipient_id)===0&&!g.recipient_id)) return {note:'Recipient mismatch.'};
+    if(meta.plan!==undefined&&meta.plan!==g.plan) return {note:'Plan mismatch.'};
+    if(meta.couple_id!==undefined&&metaId(meta.couple_id)!==(g.couple_id||null)&&
+       !(metaId(meta.couple_id)===0&&!g.couple_id)) return {note:'Couple mismatch.'};
+    // Reference reuse: our stored ref must match (checked above); a ref
+    // first seen here must not belong to another gift. Same for gateway.
+    if(ev.ref&&db.prepare('SELECT id FROM premium_gifts WHERE provider_ref=? AND id<>?').get(ev.ref,g.id))
+      return {note:'Provider reference already used.'};
+    if(ev.gatewayRef&&db.prepare('SELECT id FROM premium_gifts WHERE gateway_ref=? AND id<>?').get(ev.gatewayRef,g.id))
+      return {note:'Gateway reference already used.'};
+    const payer=db.prepare('SELECT * FROM users WHERE id=?').get(g.payer_id);
+    if(!payer) return {note:'Payer account gone.'};
+    if(g.recipient_id){ const recip=db.prepare('SELECT * FROM users WHERE id=?').get(g.recipient_id);
+      if(!recip||!g.couple_id||payer.couple_id!==g.couple_id||recip.couple_id!==g.couple_id)
+        return {note:'Couple no longer together — gift not activated.'}; }
+    else if(g.couple_id&&payer.couple_id!==g.couple_id) return {note:'Couple dissolved — not activated.'};
+    const plan=PLANS[g.plan]; if(!plan) return {note:'Unknown plan.'};
+    const now=new Date();
+    // Stack on entitlement the PAYER owns, never on partner coverage.
+    const base=ownedPremiumUntilFor(payer);
+    const start=base&&base>now.toISOString()?new Date(base):now;
+    const expires=new Date(start.getTime()+plan.days*864e5).toISOString();
+    const claim=db.prepare("UPDATE premium_gifts SET status='active',starts_at=?,expires_at=?,paid_at=CURRENT_TIMESTAMP,provider_ref=COALESCE(provider_ref,?),gateway_ref=COALESCE(gateway_ref,?) WHERE id=? AND status IN ('pending_payment','expired')")
+      .run(start.toISOString(),expires,ev.ref||null,ev.gatewayRef||null,g.id);
+    if(!claim.changes) return {note:'Gift already activated.'};
+    db.prepare('UPDATE users SET premium_until=? WHERE id=? AND (premium_until IS NULL OR premium_until<?)')
+      .run(expires,g.payer_id,expires);
+    return {activated:true,giftId:g.id,expiresAt:expires}; }); }
+    catch(e){ return {note:'Provider reference already used.'}; } };
   if(p==='/api/premium/webhook'&&m==='POST'){
-    if(!process.env.SQUAD_WEBHOOK_SECRET) return json(res,501,{error:'Webhook secret not configured.'});
+    // Squad signs with the merchant secret key itself (no separate webhook
+    // secret): SQUAD_WEBHOOK_SECRET may hold the same value, else fall back.
+    const whSecret=process.env.SQUAD_WEBHOOK_SECRET||process.env.SQUAD_SECRET_KEY;
+    if(!whSecret) return json(res,501,{error:'Webhook secret not configured.'});
     const whKey='webhook-fail:'+clientIp(req);
     if(rateLimited(whKey,envInt('WEBHOOK_FAIL_RATE_LIMIT',100),5*60e3))
       return json(res,429,{error:'Too many bad signatures.'});
-    // HMAC over the RAW request bytes — re-serialised JSON is not the signed body.
-    const sig=String(req.headers['x-squad-encrypted-body']||'').toUpperCase();
-    const expect=crypto.createHmac('sha512',process.env.SQUAD_WEBHOOK_SECRET).update(rawBody).digest('hex').toUpperCase();
-    if(sig.length!==expect.length||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expect))){
+    // HMAC-SHA512 over the RAW request bytes — re-serialised JSON is not
+    // the signed body. Header: x-squad-encrypted-body (hex).
+    if(!Squad.verifySignature(rawBody,req.headers['x-squad-encrypted-body'],whSecret)){
       noteAttempt(whKey); return json(res,401,{error:'Bad signature.'}); }
-    const data=(body.data&&typeof body.data==='object'&&!Array.isArray(body.data))?body.data:body;
-    const metaRaw=(data.metadata&&typeof data.metadata==='object'&&!Array.isArray(data.metadata))?data.metadata:
-      ((data.meta&&typeof data.meta==='object'&&!Array.isArray(data.meta))?data.meta:{});
-    const meta=metaRaw;
-    // Strict id shape: booleans/objects must not coerce (+true===1 used to
-    // satisfy a payer_id check for user 1).
-    const metaId=v=>isSafeId(v)?v:(typeof v==='string'&&/^\d{1,15}$/.test(v)?+v:null);
-    const giftId=metaId(meta.gift_id!==undefined?meta.gift_id:data.gift_id);
-    // Exact success allowlist — 'unsuccessful' must never match /success/.
-    const SUCCESS=new Set(['charge_success','success','successful','transaction_success',
-      'payment_success','charge.success','payment.successful']);
-    const states=[body.event,data.transaction_status,data.status]
-      .filter(v=>typeof v==='string').map(v=>v.trim().toLowerCase());
-    const ok=states.some(v=>SUCCESS.has(v))&&
-      !states.some(v=>/fail|unsuccess|declin|revers|refund|cancel|pending|abandon/.test(v));
+    // Documented shape {Event:'charge_successful',TransactionRef,Body:{…,
+    // meta}} plus defensive variants — see lib/squad.js. Strict semantics:
+    // exact success, kobo amount, NGN, matching meta, fresh/matching refs.
+    const ev=Squad.parseWebhook(body);
     const no=(note)=>json(res,200,{ok:true,activated:false,note});
-    if(!ok||!giftId) return no('Signature verified; not a success event for a gift.');
-    const refRaw=data.transaction_ref!==undefined?data.transaction_ref:data.reference;
-    const ref=(typeof refRaw==='string'||typeof refRaw==='number')?String(refRaw).trim():'';
-    if(!ref||ref.length>200) return no('Missing provider reference.');
-    // Everything that decides activation is re-read inside the transaction:
-    // gift state, couple state, reference reuse and the stacking base (two
-    // simultaneous payments must stack twice, not compute the same expiry).
-    let outcome;
-    try{ outcome=tx(()=>{
-      const g=db.prepare("SELECT * FROM premium_gifts WHERE id=? AND status='pending_payment'").get(giftId);
-      if(!g) return {note:'Signature verified; no pending gift matched this event.'};
-      // Amount in kobo ONLY, currency NGN, both required.
-      if(!isInt(data.amount)||data.amount!==g.amount*100) return {note:'Amount mismatch (kobo).'};
-      if(typeof data.currency!=='string'||data.currency.toUpperCase()!=='NGN')
-        return {note:'Currency mismatch.'};
-      // Metadata, when present, must name this gift's people/plan.
-      if(meta.payer_id!==undefined&&metaId(meta.payer_id)!==g.payer_id) return {note:'Payer mismatch.'};
-      if(meta.recipient_id!==undefined&&metaId(meta.recipient_id)!==(g.recipient_id||null)&&
-         !(metaId(meta.recipient_id)===0&&!g.recipient_id)) return {note:'Recipient mismatch.'};
-      if(meta.plan!==undefined&&meta.plan!==g.plan) return {note:'Plan mismatch.'};
-      if(meta.couple_id!==undefined&&metaId(meta.couple_id)!==(g.couple_id||null)&&
-         !(metaId(meta.couple_id)===0&&!g.couple_id)) return {note:'Couple mismatch.'};
-      if(db.prepare('SELECT id FROM premium_gifts WHERE provider_ref=? AND id<>?').get(ref,g.id))
-        return {note:'Provider reference already used.'};
-      // Dissolved couple: a couple payment cannot activate after unlink/delete.
-      const payer=db.prepare('SELECT * FROM users WHERE id=?').get(g.payer_id);
-      if(!payer) return {note:'Payer account gone.'};
-      if(g.recipient_id){ const recip=db.prepare('SELECT * FROM users WHERE id=?').get(g.recipient_id);
-        if(!recip||!g.couple_id||payer.couple_id!==g.couple_id||recip.couple_id!==g.couple_id)
-          return {note:'Couple no longer together — gift not activated.'}; }
-      else if(g.couple_id&&payer.couple_id!==g.couple_id) return {note:'Couple dissolved — not activated.'};
-      const plan=PLANS[g.plan]; if(!plan) return {note:'Unknown plan.'};
-      const now=new Date();
-      // Stack on entitlement the PAYER owns, never on partner coverage:
-      // stacking on a partner's yearly gift minted unpaid personal Premium.
-      const base=ownedPremiumUntilFor(payer);
-      const start=base&&base>now.toISOString()?new Date(base):now;
-      const expires=new Date(start.getTime()+plan.days*864e5).toISOString();
-      const claim=db.prepare("UPDATE premium_gifts SET status='active',starts_at=?,expires_at=?,paid_at=CURRENT_TIMESTAMP,provider_ref=? WHERE id=? AND status='pending_payment'")
-        .run(start.toISOString(),expires,ref,g.id);
-      if(!claim.changes) return {note:'Gift already activated.'};
-      // premium_until is payer-owned; partner coverage comes from the gift row.
-      db.prepare('UPDATE users SET premium_until=? WHERE id=? AND (premium_until IS NULL OR premium_until<?)')
-        .run(expires,g.payer_id,expires);
-      return {activated:true,giftId:g.id,expiresAt:expires}; }); }
-    catch(e){ return no('Provider reference already used.'); }
+    if(ev.kind==='other') return no('Signature verified; not an actionable Squad event.');
+    if(!ev.ref&&!ev.gatewayRef) return no('Missing provider reference.');
+    const outcome=applySquadEvent(ev);
+    if(outcome.revoked) return json(res,200,{ok:true,activated:false,revoked:true,
+      giftId:outcome.giftId,kind:outcome.kind});
     if(!outcome.activated) return no(outcome.note);
+    // Receipt to payer + reveal to recipient, ONLY now that payment has
+    // activated the gift — a pending surprise is never emailed about.
+    emailAuto.fire(emailAuto.onGiftActivated(db,outcome.giftId));
     return json(res,200,{ok:true,activated:true,giftId:outcome.giftId,expiresAt:outcome.expiresAt}); }
-
+  // Verify-poll fallback: webhook lost? The payer (returning from Squad
+  // checkout) asks us to verify server-side with the merchant secret.
+  // Activation goes through applySquadEvent — identical checks to the
+  // webhook. Honest when unconfigured: 501, nothing faked. A non-success
+  // poll leaves the gift pending (transfers settle late); only proven
+  // success activates, exactly once.
+  const verifyMatch=p.match(/^\/api\/premium\/gifts\/(\d{1,15})\/verify$/);
+  if(verifyMatch&&m==='POST'){ if(!needAuth())return;
+    runGiftExpiry();
+    const g=db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(+verifyMatch[1]);
+    if(!g||(g.payer_id!==user.id&&g.recipient_id!==user.id))
+      return json(res,404,{error:'Gift not found.'});
+    if(g.payer_id!==user.id){ // payer owns the payment; surprise stays hidden
+      if(g.status==='pending_payment'&&g.reveal==='surprise')
+        return json(res,404,{error:'Gift not found.'});
+      return json(res,403,{error:'Only the payer can verify this payment.'}); }
+    if(g.status==='active')
+      return json(res,200,{ok:true,activated:false,alreadyActive:true,
+        configured:!!process.env.SQUAD_SECRET_KEY,gift:giftView(g,user)});
+    if(!['pending_payment','expired'].includes(g.status))
+      return json(res,200,{ok:true,activated:false,status:g.status,
+        configured:!!process.env.SQUAD_SECRET_KEY,gift:giftView(g,user),
+        note:'This payment is '+g.status+' and cannot be verified.'});
+    if(!process.env.SQUAD_SECRET_KEY)
+      return json(res,501,{error:'Payments are not configured yet (SQUAD_SECRET_KEY missing). Nothing was charged and Premium is not active yet.',
+        configured:false,activated:false,gift:giftView(g,user)});
+    if(!g.provider_ref)
+      return json(res,409,{error:'No checkout was started for this gift yet — start checkout first, then verify.',
+        configured:true,activated:false,gift:giftView(g,user)});
+    const vKey='verify:'+user.id+':'+g.id;
+    if(rateLimited(vKey,envInt('VERIFY_RATE_LIMIT',30),10*60e3))
+      return json(res,429,{error:'Too many verification checks — wait a little, love.'});
+    noteAttempt(vKey);
+    const v=await Squad.verifyTransaction({secret:process.env.SQUAD_SECRET_KEY,
+      transactionRef:g.provider_ref});
+    if(v.error) return json(res,502,{error:v.error,configured:true,
+      activated:false,gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)});
+    if(v.event.kind!=='success')
+      return json(res,200,{ok:true,activated:false,configured:true,
+        paymentStatus:v.event.status||'pending',
+        note:'Squad has not confirmed this payment yet — it stays pending. Check again in a little while.',
+        gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)});
+    const outcome=applySquadEvent(v.event,g.id);
+    if(outcome.activated)
+      emailAuto.fire(emailAuto.onGiftActivated(db,outcome.giftId));
+    return json(res,200,{ok:true,activated:!!outcome.activated,configured:true,
+      expiresAt:outcome.expiresAt||null,note:outcome.note||null,
+      gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)}); }
   // --- cover a date / put money toward a goal (pledge tracking; Ayanfe holds no money) ---
   if(p==='/api/contributions'&&m==='GET'){ if(!needCouple())return;
     return json(res,200,{contributions:db.prepare('SELECT * FROM contributions WHERE couple_id=? ORDER BY id DESC').all(user.couple_id),
@@ -1615,6 +1772,7 @@ async function api(req,res,url){
       letterAnswers:db.prepare(`SELECT la.* FROM letter_answers la JOIN letters l ON l.id=la.letter_id
         WHERE l.creator_id=?`).all(user.id),
       care:careView(user.id),
+      emailPreferences:emailAuto.getPrefs(db,user.id),
       premiumGifts:gifts,
       contributions:user.couple_id
         ?db.prepare('SELECT * FROM contributions WHERE couple_id=? OR payer_id=?').all(user.couple_id,user.id)
@@ -1636,6 +1794,8 @@ async function api(req,res,url){
     db.prepare('UPDATE invites SET used_by=NULL WHERE used_by=?').run(user.id);
     db.prepare('DELETE FROM care_logs WHERE user_id=?').run(user.id);
     db.prepare('DELETE FROM care_settings WHERE user_id=?').run(user.id);
+    db.prepare('DELETE FROM email_preferences WHERE user_id=?').run(user.id);
+    db.prepare('DELETE FROM email_log WHERE user_id=?').run(user.id);
     db.prepare('DELETE FROM daily_answers WHERE user_id=?').run(user.id);
     db.prepare('DELETE FROM goal_checkins WHERE user_id=?').run(user.id);
     db.prepare('DELETE FROM weekly_reviews WHERE user_id=?').run(user.id);
@@ -1662,6 +1822,40 @@ const server=http.createServer(async(req,res)=>{
     const url=new URL(req.url,'http://x');
     if(req.method==='HEAD'){ const origEnd=res.end.bind(res);
       res.end=()=>origEnd(); } // HEAD: headers only, whatever the handler writes
+    if(url.pathname==='/email/unsubscribe'&&['GET','POST'].includes(req.method)){
+      const htmlHead={'Content-Type':'text/html','Cache-Control':'no-store','X-Robots-Tag':'noindex, nofollow',...secHeaders()};
+      const page=(title,inner)=>letterShell(title,`<h1>${esc(title)}</h1>${inner}`);
+      const unsubKey='unsubscribe:'+clientIp(req);
+      if(rateLimited(unsubKey,60,3600e3)){ res.writeHead(429,htmlHead);
+        return res.end(page('Slow down, love','<p class="intro">Too many attempts. Wait a little, then try again.</p>')); }
+      noteAttempt(unsubKey);
+      let token=url.searchParams.get('token')||'', scope='category';
+      if(req.method==='POST'){
+        const body=await readBody(req).catch(()=>({}));
+        if(body&&typeof body==='object'){
+          if(typeof body.token==='string'&&body.token) token=body.token;
+          if(body.scope==='all') scope='all'; }
+        const done=emailAuto.applyUnsubscribe(db,token,scope);
+        if(!done){ res.writeHead(400,htmlHead);
+          return res.end(page('That link is not valid','<p class="intro">This unsubscribe link could not be verified. You can manage email preferences inside Ayanfe instead.</p><a class="cta" href="/">Open Ayanfe</a>')); }
+        if((req.headers.accept||'').includes('application/json'))
+          return json(res,200,{ok:true,unsubscribed:scope==='all'?'all':done.category,
+            preferences:done.preferences});
+        res.writeHead(200,htmlHead);
+        return res.end(page('You are unsubscribed',
+          `<p class="intro">${scope==='all'?'All reminder and lifecycle emails are off.':`Those emails are off.`} Account and payment email (receipts, password reset) still reaches you — that is your service mail.</p><a class="cta" href="/">Open Ayanfe</a>`)); }
+      const v=emailAuto.verifyUnsubscribe(token);
+      if(!v){ res.writeHead(400,htmlHead);
+        return res.end(page('That link is not valid','<p class="intro">This unsubscribe link could not be verified. You can manage email preferences inside Ayanfe instead.</p><a class="cta" href="/">Open Ayanfe</a>')); }
+      const label={lifecycle:'lifecycle emails',nudges:'daily and weekly reminder emails',
+        care:'Care reminder emails',all:'all reminder and lifecycle emails'}[v.category];
+      res.writeHead(200,htmlHead);
+      return res.end(page('Unsubscribe?',
+        `<p class="intro">Turn off ${esc(label)} from Ayanfe? Account and payment email still reaches you.</p>`+
+        `<form method="post" action="/email/unsubscribe"><input type="hidden" name="token" value="${esc(token)}">`+
+        `<button type="submit">Yes, unsubscribe me</button></form>`+
+        (v.category!=='all'
+          ? `<form method="post" action="/email/unsubscribe"><input type="hidden" name="token" value="${esc(token)}"><input type="hidden" name="scope" value="all"><button type="submit">Turn off all reminder &amp; lifecycle email</button></form>` : ''))); }
     // Page/static routes are GET/HEAD (plus the letter answer POST):
     // DELETE /l/<slug> and POST /app.js used to answer 200 with the page.
     if(!url.pathname.startsWith('/api/')&&
@@ -1728,15 +1922,20 @@ const server=http.createServer(async(req,res)=>{
           if(dup) return 'dup';
           if(db.prepare('SELECT COUNT(*) n FROM letter_answers WHERE letter_id=?').get(letter.id).n>=100)
             return 'full';
-          db.prepare('INSERT INTO letter_answers(letter_id,answers,from_name) VALUES(?,?,?)')
+          const ins=db.prepare('INSERT INTO letter_answers(letter_id,answers,from_name) VALUES(?,?,?)')
             .run(letter.id,answersJson,fromName);
-          return 'ok'; });
+          return {ok:true,answerId:ins.lastInsertRowid}; });
         if(outcome==='gone'){ res.writeHead(404,htmlHead);
           return res.end(letterError('This letter could not be found','The link may be mistyped, or the letter may have been deleted by its writer.')); }
         if(outcome==='closed'){ res.writeHead(410,htmlHead);
           return res.end(letterError('This letter has been closed','Its writer closed it, so no new answers can be added. 💌')); }
         if(outcome==='full'){ res.writeHead(429,htmlHead);
           return res.end(letterError('This letter is full','It has received plenty of answers already. 💌')); }
+        // Notify the creator (never the answer contents). A duplicate
+        // double-submit ('dup') does not email again.
+        if(outcome&&outcome.ok)
+          emailAuto.fire(emailAuto.onLetterAnswer(db,
+            {letterId:letter.id,answerId:outcome.answerId,fromName}));
         res.writeHead(200,htmlHead); return res.end(letterPage(letter,true)); }
       res.writeHead(200,htmlHead); return res.end(letterPage(letter)); }
     if(url.pathname.startsWith('/l/')){ res.writeHead(404,{'Content-Type':'text/html','Cache-Control':'no-store','X-Robots-Tag':'noindex, nofollow',...secHeaders()});
