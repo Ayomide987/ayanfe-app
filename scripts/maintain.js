@@ -23,13 +23,21 @@ process.umask(0o077);
 const APP_DIR = path.join(__dirname, '..');
 const die = msg => { console.error('maintain.js: ' + msg); process.exit(1); };
 
+const pendingGifts = require('../lib/pending-gifts');
 // Same rules as the boot purge in lib/db.js — keep the two in sync.
+// Entries: [label, sql, table, countSql?]. The pending-gift entry is an
+// UPDATE (status='expired', not a delete: the payment ledger row stays,
+// and a late proven payment can still activate it — lib/pending-gifts.js).
+const GIFT_TTL = pendingGifts.pendingGiftTtlDays();
 const PURGES = [
-  ['expired sessions', "DELETE FROM sessions WHERE expires < datetime('now')"],
-  ['unused invites >7d', "DELETE FROM invites WHERE used_by IS NULL AND created_at < datetime('now','-7 days')"],
-  ['used invites >30d', "DELETE FROM invites WHERE used_by IS NOT NULL AND created_at < datetime('now','-30 days')"],
-  ['expired/used password resets', "DELETE FROM password_resets WHERE expires < datetime('now') OR used_at IS NOT NULL"],
-  ['reports >24mo', "DELETE FROM reports WHERE created_at < datetime('now','-24 months')"],
+  ['expired sessions', "DELETE FROM sessions WHERE expires < datetime('now')", 'sessions'],
+  ['unused invites >7d', "DELETE FROM invites WHERE used_by IS NULL AND created_at < datetime('now','-7 days')", 'invites'],
+  ['used invites >30d', "DELETE FROM invites WHERE used_by IS NOT NULL AND created_at < datetime('now','-30 days')", 'invites'],
+  ['expired/used password resets', "DELETE FROM password_resets WHERE expires < datetime('now') OR used_at IS NOT NULL", 'password_resets'],
+  ['reports >24mo', "DELETE FROM reports WHERE created_at < datetime('now','-24 months')", 'reports'],
+  ['email log >24mo', "DELETE FROM email_log WHERE created_at < datetime('now','-24 months')", 'email_log'],
+  [`pending gifts >${GIFT_TTL}d expired`, pendingGifts.expiryUpdateSql(GIFT_TTL),
+    'premium_gifts', pendingGifts.expiryCountSql(GIFT_TTL)],
 ];
 
 function defaultDbFile() {
@@ -65,19 +73,17 @@ try {
 
   const walBefore = fs.existsSync(file + '-wal') ? fs.statSync(file + '-wal').size : 0;
   if (args['dry-run']) {
-    for (const [label, sql] of PURGES) {
-      const table = sql.match(/FROM (\w+)/)[1];
+    for (const [label, sql, table, countSql] of PURGES) {
       if (!tables.has(table)) { console.log(`  ${label}: table missing, skipped`); continue; }
-      const n = db.prepare(sql.replace(/^DELETE/, 'SELECT COUNT(*) n').replace(/ WHERE/, ' WHERE'))
-        .get().n;
+      const n = db.prepare(countSql ||
+        sql.replace(/^DELETE/, 'SELECT COUNT(*) n')).get().n;
       console.log(`  would purge ${n} ${label}`);
     }
     console.log(`dry-run: nothing changed (db ${fs.statSync(file).size} bytes, wal ${walBefore} bytes)`);
   } else {
     db.exec('BEGIN IMMEDIATE');
     try {
-      for (const [label, sql] of PURGES) {
-        const table = sql.match(/FROM (\w+)/)[1];
+      for (const [label, sql, table] of PURGES) {
         if (!tables.has(table)) { console.log(`  ${label}: table missing, skipped`); continue; }
         console.log(`  purged ${db.prepare(sql).run().changes} ${label}`);
       }
