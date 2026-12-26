@@ -277,6 +277,7 @@ async function boot(){ const main=$('#app'); if(main) main.tabIndex=-1;
   if(ME&&ME.user&&wantsEmailPrefs()){ TAB='us'; window._focusEmailPrefs=true; }
   try{ history.replaceState({tab:TAB},'',location.pathname+location.search); }catch{}
   render();
+  checkPremiumReturn().catch(()=>{});
   try{ window.AyanfeNative&&window.AyanfeNative.onReady&&window.AyanfeNative.onReady(); }catch{} }
 const TAB_LABELS={today:'Today',goals:'Goals',dates:'Dates',letters:'Letters',ludo:'Ludo',care:'Care',us:'Us'};
 function render(){ clearInterval(pollTimer); nextGen();
@@ -865,6 +866,7 @@ async function usView(){ const u=ME.user; const gen=GEN;
     · ${esc(g.plan)} · ${esc(g.currency)} ${(Number(g.amount)||0).toLocaleString()} · <b>${esc(String(g.status||'').replace('_',' '))}</b>
     ${g.expiresAt?`· until ${new Date(g.expiresAt).toLocaleDateString()}`:''} · renewal: ${esc(g.renewal==='partner_pending'?'asking partner (only if they accept)':g.renewal)}
     ${g.kind==='gift'?` <span class="pill">${g.reveal==='surprise'?(g.seen?'💌 Surprise reveal opened':'💌 Surprise reveal — not opened yet'):'Quiet unlock'}</span>`:''}
+    ${g.mine&&g.status==='pending_payment'?`<button type="button" class="small" onclick="verifyGift(${g.id})">I have paid — check ♥</button>`:''}
     ${g.mine&&['pending_payment','active'].includes(g.status)?`<button type="button" class="small" aria-label="${g.status==='pending_payment'?'Cancel':'Stop renewal for'} Premium ${esc(g.plan)}" onclick="cancelGift(${g.id})">${g.status==='pending_payment'?'Cancel':'Stop renewal'}</button>`:''}
     ${g.forMe&&g.renewal!=='partner'&&g.status==='active'?`<button type="button" class="small" aria-label="Take over renewing Premium ${esc(g.plan)}" onclick="takeOverRenewal(${g.id})">I'll renew it next time ♥</button>`:''}</p>`).join('');
   const profileHtml=`
@@ -1044,8 +1046,8 @@ window.turnOffAllEmail=async()=>{ try{
 // vapidPublicKey}, POST/DELETE /api/push/subscribe, GET
 // /api/push/subscriptions (id/platform/created_at only — no endpoint, so
 // other devices can be counted but not revoked from here). Subscription
-// storage is live; web-push sending (RFC 8291) is not wired yet, so the
-// copy below never promises a notification will arrive today.
+// storage + web-push sending (RFC 8291/VAPID) are live in code; copy
+// below promises delivery only when cfg.webPushConfigured is true.
 const vapidKeyBytes=b64url=>{ const b64=b64url.replace(/-/g,'+').replace(/_/g,'/');
   return Uint8Array.from(atob(b64+'='.repeat((4-b64.length%4)%4)),c=>c.charCodeAt(0)); };
 const subKeyMatches=(sub,vapidPublicKey)=>{ try{
@@ -1057,11 +1059,47 @@ async function pushDeviceCount(){ try{
     const d=await api('/api/push/subscriptions');
     return Array.isArray(d.subscriptions)?d.subscriptions.length:null;
   }catch{ return null; } }
+
+// Native (Android FCM) bridge: MainActivity exposes requestPush /
+// getPushState / getPushToken and fires 'ayanfe-push-state'. Builds
+// without google-services.json report fcm-not-configured and the UI
+// above stays honest. Token registers only after user opt-in (or when
+// permission was already granted and a token exists — self-heal).
+function nativePushState(){ try{
+  const raw=window.AyanfeNative&&window.AyanfeNative.getPushState
+    &&window.AyanfeNative.getPushState();
+  return raw?JSON.parse(raw):null; }catch{ return null; } }
+async function registerNativeToken(){ const token=window.AyanfeNative
+  &&window.AyanfeNative.getPushToken&&window.AyanfeNative.getPushToken();
+  if(!token) return false;
+  await post('/api/push/subscribe',{endpoint:token,platform:'fcm'});
+  return true; }
+window.enableNativeNotifications=async()=>{ try{
+  window.AyanfeNative.requestPush();
+  const onState=async e=>{ const st=e.detail||nativePushState();
+    if(st&&st.state==='ready'){ window.removeEventListener('ayanfe-push-state',onState);
+      try{ await registerNativeToken(); toast('Notifications on 🔔'); }
+      catch(err){ toast(err.message); }
+      updateNotifBtn(); }
+    else if(st&&st.state==='permission-needed'){
+      window.removeEventListener('ayanfe-push-state',onState);
+      toast('Notifications are off for Ayanfe in your phone settings — allow them there, then tap again.');
+      updateNotifBtn(); } };
+  window.addEventListener('ayanfe-push-state',onState);
+  setTimeout(()=>window.removeEventListener('ayanfe-push-state',onState),60000);
+  updateNotifBtn(); }catch(e){ toast(e.message); } };
 async function updateNotifBtn(){ const box=$('#notifBox'); if(!box)return;
   const set=html=>{ const b=$('#notifBox'); if(b)b.innerHTML=html; };
-  if(isNativeShell()){ set(`<button type="button" class="small" id="notifBtn" disabled>Notifications in the app — coming with launch setup 🔔</button>
+  if(isNativeShell()){ const st=nativePushState();
+    if(!st||st.state==='fcm-not-configured'){ set(`<button type="button" class="small" id="notifBtn" disabled>Notifications in the app — coming with launch setup 🔔</button>
     <p class="muted" role="status">Push inside the installed app switches on when our launch notification setup is live.
     Nothing is broken and there is nothing for you to do — email reminders below work meanwhile.</p>`); return; }
+    if(st.state==='ready'){ registerNativeToken().catch(()=>{});
+      set(`<p role="status"><span class="pill">Notifications on for this device 🔔</span></p>
+      <p class="muted" role="status">Discreet notifications are live in the app. Turn them off any time in your phone's app settings.</p>`); return; }
+    set(`<button type="button" class="small" id="notifBtn" onclick="enableNativeNotifications()">Turn on notifications 🔔</button>
+    <p class="muted" role="status">${st.state==='awaiting-token'?'Almost there — finishing notification setup on this device…':'One tap, this device only. Your phone will ask permission; discreet copy only, never your private words.'}</p>`);
+    return; }
   if(!('Notification' in window)||!('serviceWorker' in navigator)||!('PushManager' in window)){
     set(`<button type="button" class="small" id="notifBtn" disabled>Notifications need the installed app</button>
     <p class="muted" role="status">This browser cannot do push. Add Ayanfe to your Home Screen (or open the installed app),
@@ -1092,7 +1130,7 @@ async function updateNotifBtn(){ const box=$('#notifBox'); if(!box)return;
     const n=await pushDeviceCount();
     set(`<p role="status"><span class="pill">Notifications on for this device 🔔</span></p>
     <p class="muted" role="status">Your subscription is saved${n!=null?` — ${n} device${n===1?'':'s'} subscribed in total`:''}.
-    Discreet notifications switch on with our launch sending setup; until then nothing is sent and nothing is faked.
+    ${cfg&&cfg.webPushConfigured?'Discreet notifications are live for this device.':'Discreet notifications switch on with our launch sending setup; until then nothing is sent and nothing is faked.'}
     ${n!=null&&n>1?'To turn off another device, open Ayanfe on that device and turn it off there.':''}</p>
     <button type="button" class="small ghost-dark" id="notifBtn" onclick="disableNotifications()">Turn off on this device</button>`);
     return; }
@@ -1147,6 +1185,7 @@ window.confirmCheckout=async()=>{ const c=window._pendingCheckout; if(!c||window
   window._checkoutBusy=true;
   document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=true);
   try{ const d=await post('/api/premium/checkout',c);
+    if(d.gift&&d.gift.id) rememberPendingGift(d.gift.id);
     if(d.checkoutUrl&&/^https:\/\//.test(d.checkoutUrl)){
       toast(d.note||'Taking you to secure checkout ♥');
       window.location.href=d.checkoutUrl; return; }
@@ -1161,6 +1200,46 @@ window.confirmCheckout=async()=>{ const c=window._pendingCheckout; if(!c||window
       box.querySelector('[role="alert"]')?.focus({preventScroll:true}); }
   } finally{ window._checkoutBusy=false;
     document.querySelectorAll('.checkout-btn,#confirmCheckoutBtn').forEach(b=>b.disabled=false); } };
+
+// Checkout return: Squad redirects back to /?premium=return, but the
+// redirect itself never unlocks Premium — only the verified webhook or
+// this server-side verify-poll does. Remember the pending gift across
+// the redirect (sessionStorage survives same-tab navigation) and poll
+// verify with backoff; transfers can settle late, so a pending answer
+// is honest, not a failure. Manual "I have paid — check" uses same path.
+const PENDING_GIFT_KEY='ayanfe_pending_gift';
+function rememberPendingGift(id){ try{ sessionStorage.setItem(PENDING_GIFT_KEY,String(id)); }catch{} }
+function forgetPendingGift(){ try{ sessionStorage.removeItem(PENDING_GIFT_KEY); }catch{} }
+function pendingGiftId(){ try{ const n=Number(sessionStorage.getItem(PENDING_GIFT_KEY));
+  return Number.isInteger(n)&&n>0?n:null; }catch{ return null; } }
+window.verifyGift=async(id,quiet)=>{ const tab=TAB;
+  try{ const d=await post(`/api/premium/gifts/${id}/verify`);
+    if(d.activated||d.alreadyActive){ forgetPendingGift();
+      ME=await api('/api/me');
+      toast('Premium is active for you both ✦'); renderIfTab(tab); return 'active'; }
+    if(d.status&&!['pending_payment','expired'].includes(d.status)){
+      forgetPendingGift(); if(!quiet) toast(d.note||'That payment is '+d.status+'.');
+      renderIfTab(tab); return d.status; }
+    if(!quiet) toast('Payment not confirmed yet, my love — if you paid by transfer it can take a little while. Nothing is lost; tap check again soon.');
+    return 'pending'; }
+  catch(e){ if(!quiet) toast(friendlyError(e.message)); return 'error'; } };
+async function checkPremiumReturn(){
+  const params=new URLSearchParams(location.search);
+  const returning=params.get('premium')==='return';
+  if(returning){ try{ const u=new URL(location.href);
+    u.searchParams.delete('premium');
+    history.replaceState(history.state,'',u.pathname+u.search); }catch{} }
+  const id=pendingGiftId();
+  if(!id||!ME||!ME.user) return;
+  if(returning) toast('Welcome back, my love — checking your payment…');
+  // Poll: now, then 4s/10s/25s/60s. Webhook usually beats us; verify is
+  // the safety net, and both activate exactly once server-side.
+  for(const delay of [0,4000,10000,25000,60000]){
+    if(delay) await new Promise(r=>setTimeout(r,delay));
+    if(pendingGiftId()!==id) return; // resolved or replaced meanwhile
+    const outcome=await window.verifyGift(id,true);
+    if(outcome!=='pending') return; }
+  toast('Payment still confirming, my love. If you paid, Premium unlocks the moment it lands — check again from Us → Payments & gifts.'); }
 window.cancelGift=async id=>{ if(!confirm('Cancel this Premium? Paid time runs to its expiry and nothing renews.'))return;
   const tab=TAB;
   try{ await post(`/api/premium/gifts/${id}/cancel`);
