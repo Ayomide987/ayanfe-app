@@ -885,12 +885,30 @@ async function usView(){ const u=ME.user; const gen=GEN;
   ${manualLocHtml('prof',u)}
   <label for="pstart">Relationship start date</label><input id="pstart" type="date" max="${todayLocal()}" value="${esc(ME.couple?.start_date||'')}">
   <button type="submit">Save</button></form></div>`;
-  const planOf=id=>(META.plans||[]).find(pl=>pl.id===id)
+  window._premPlans=prem.plans||META.plans||[];
+  const planOf=id=>(window._premPlans).find(pl=>pl.id===id)
     ||{amount:id==='yearly'?10000:1000,currency:'NGN',per:id==='yearly'?'year':'month'};
   const planPrice=id=>{ const pl=planOf(id);
     const sym=pl.currency==='NGN'?'₦':esc(pl.currency)+' ';
     return sym+(Number(pl.amount)||0).toLocaleString(); };
+  const fnd=prem.founding||u.founding||null;
+  const fOffer=prem.foundingOffer||META.founding||null;
+  const foundingHtml=fnd?`<p><span class="pill">✦ Founding Couple #${Number(fnd.rank)} of ${Number(fnd.cap)}</span></p>
+  <p class="muted">${fnd.priceLock.active
+    ?`Your yearly price is locked at <b>₦${Number(fnd.priceLock.amount).toLocaleString()}/year</b> while your Premium stays active. If it lapses, the lock ends.`
+    :fnd.priceLock.lost?'Your founding badge is yours to keep. The price-lock ended when Premium lapsed, so yearly renewals use the current price.'
+    :'Your founding badge is yours to keep, and your yearly price-lock applies while Premium stays active.'}</p>
+  <form onsubmit="event.preventDefault();saveRollCall()">
+  <label class="choice"><input type="checkbox" id="rollCallOptIn" ${fnd.rollCall.optIn?'checked':''} onchange="document.getElementById('rollCallNameWrap').hidden=!this.checked"> Show us on the founding roll-call</label>
+  <div id="rollCallNameWrap" ${fnd.rollCall.optIn?'':'hidden'}>
+  <label for="rollCallName">Name to show (your two first names is perfect)</label>
+  <input id="rollCallName" maxlength="80" autocomplete="off" value="${esc(fnd.rollCall.name||'')}" placeholder="e.g. Tunde &amp; Amara"></div>
+  <p class="muted">Opt-in only. Either of you can remove your names any time; your badge and price-lock do not change.</p>
+  <button type="submit" class="small">Save roll-call choice</button></form>`
+  :(fOffer&&fOffer.remaining>0?`<p class="muted"><b>Founding Couples:</b> the first ${Number(fOffer.cap)} paying couples keep the ₦${Number(fOffer.lockAmount).toLocaleString()}/year price locked while Premium stays active, with a founding badge. ${Number(fOffer.remaining)} of ${Number(fOffer.cap)} places remain.</p>`
+  :fOffer?`<p class="muted">All ${Number(fOffer.cap)} Founding Couple places have been claimed.</p>`:'');
   const premiumHtml=ME.partner?`<div class="card"><h2>Ayanfe Premium <span class="gold">✦</span></h2>
+  ${foundingHtml}
   <p><b>${planPrice('monthly')}/month</b> or <b>${planPrice('yearly')}/year</b> — one pays, both unlock. Pay for you both, or gift it to ${esc(partnerName())}.</p>
   <p class="muted">Premium today unlocks <b>unlimited active goals</b> (free keeps 3) — and the option to gift that to your love.
   Everything else you see here — Ludo, the daily question, letters, dates and care — stays free for both of you.
@@ -1159,8 +1177,14 @@ window.saveProfile=async()=>{ const tab=TAB; try{
   await api('/api/profile',{method:'PATCH',body:{name:$('#pname').value.trim(),special_name:$('#pspecial').value.trim(),...loc}});
   if(ME.couple) await api('/api/couple',{method:'PATCH',body:{start_date:$('#pstart').value||null}});
   ME=await api('/api/me'); toast('Saved ♥'); renderIfTab(tab); }catch(e){ toast(e.message); } };
+window.saveRollCall=async()=>{ const tab=TAB;
+  try{ const optIn=$('#rollCallOptIn')?.checked===true;
+    const d=await post('/api/premium/founding/roll-call',
+      {optIn,name:optIn?($('#rollCallName')?.value||'').trim():undefined});
+    toast(d.note||'Saved ♥'); renderIfTab(tab); }
+  catch(e){ toast(friendlyError(e.message)); } };
 window.checkout=plan=>{ const mode=document.querySelector('input[name=paymode]:checked')?.value||'us';
-  const pl=(META.plans||[]).find(x=>x.id===plan);
+  const pl=(window._premPlans||META.plans||[]).find(x=>x.id===plan);
   const price=pl?((pl.currency==='NGN'?'₦':esc(pl.currency)+' ')
     +(Number(pl.amount)||0).toLocaleString()+' for one '+pl.per)
     :(plan==='yearly'?'₦10,000 for one year':'₦1,000 for one month');
