@@ -8,6 +8,7 @@ const emailAuto = require('./lib/email-automation'); // consent/dedupe/triggers/
 const push = require('./lib/push');
 const Squad = require('./lib/squad'); // documented Squad payloads + checkout initiate
 const pendingGifts = require('./lib/pending-gifts'); // unpaid-checkout expiry job
+const Founding = require('./lib/founding'); // first-100 paying couples: badge + price-lock
 const Geo = require('./lib/geo'); // country -> state -> city picker dataset (GeoNames, CC BY 4.0)
 
 const PORT = (()=>{ const raw=process.env.PORT; if(raw===undefined||raw==='') return 4173;
@@ -206,7 +207,9 @@ const pubUser = u => { if(!u) return null; const until=premiumUntilFor(u);
   lat:u.lat??null,lon:u.lon??null,
   customLocation:u.location_source==='manual'||(u.lat==null&&!!u.city),hasCoords:u.lat!=null&&u.lon!=null,
   special_name:u.special_name,couple_id:u.couple_id,premiumUntil:until,
-  premium:!!(until&&until>new Date().toISOString())}; };
+  premium:!!(until&&until>new Date().toISOString()),
+  founding:Founding.view(Founding.rowForCouple(db,u.couple_id),
+    !!(until&&until>new Date().toISOString()))}; };
 // Partner view: never the partner's email or exact centroid coordinates.
 const pubPartner=u=>{ if(!u) return null; const p=pubUser(u); delete p.email; delete p.lat; delete p.lon; return p; };
 function canonicalTz(tz){ if(!tz||typeof tz!=='string'||tz.length>64) return null;
@@ -330,6 +333,9 @@ function dissolveCouple(coupleId){ if(!coupleId) return; return tx(()=>{
     db.prepare(`DELETE FROM ${t} WHERE couple_id=?`).run(coupleId);
   db.prepare('UPDATE premium_gifts SET couple_id=NULL WHERE couple_id=?').run(coupleId);
   db.prepare('UPDATE contributions SET couple_id=NULL WHERE couple_id=?').run(coupleId);
+  // Founding rank is historical and retired with the couple; the roll-call
+  // name was consented by that couple and must not outlive it.
+  db.prepare('UPDATE founding_couples SET roll_call_opt_in=0,roll_call_name=NULL WHERE couple_id=?').run(coupleId);
   db.prepare('UPDATE users SET couple_id=NULL WHERE couple_id=?').run(coupleId);
   db.prepare('DELETE FROM couples WHERE id=?').run(coupleId); }); }
 
@@ -536,7 +542,7 @@ async function api(req,res,url){
 
   if(p==='/api/meta'&&m==='GET') return json(res,200,{cities:C.CITIES,categories:C.GOAL_CATEGORIES,
     goalTemplates:C.GOAL_TEMPLATES,letterTemplates:C.LETTER_TEMPLATES,dateJar:C.DATE_JAR,
-    plans:Object.values(PLANS),romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,
+    plans:Object.values(PLANS),founding:Founding.offerView(db),romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,
     gift:{modes:['us','gift'],reveals:['surprise','quiet'],renewals:['payer','partner','none'],
       rules:'One pays, both unlock. A gift is one payment for the chosen period — your partner is never charged. '+
         'Renewal stays with the payer unless your partner personally accepts taking it over. '+
@@ -1431,9 +1437,32 @@ async function api(req,res,url){
     // A pending surprise stays hidden from the recipient until payment activates it.
     const visible=all.filter(g=>g.payer_id===user.id||
       (user.couple_id&&g.couple_id===user.couple_id&&(g.status==='active'||g.reveal==='quiet')));
-    return json(res,200,{premium:pubUser(user).premium,premiumUntil:premiumUntilFor(user),
-      plans:Object.values(PLANS),romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,gifts:visible.map(g=>giftView(g,user)),
+    const premActive=pubUser(user).premium;
+    Founding.noteLapseIfAny(db,user.couple_id,premActive);
+    const fRow=Founding.rowForCouple(db,user.couple_id);
+    const plans=Object.values(PLANS).map(pl=>pl.id==='yearly'
+      ?{...pl,amount:Founding.yearlyAmount(fRow,premActive,pl.amount),
+        priceLocked:Founding.priceLockActive(fRow,premActive)}:pl);
+    return json(res,200,{premium:premActive,premiumUntil:premiumUntilFor(user),
+      plans,founding:Founding.view(fRow,premActive),foundingOffer:Founding.offerView(db),
+      romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,gifts:visible.map(g=>giftView(g,user)),
       paymentsConfigured:!!process.env.SQUAD_SECRET_KEY}); }
+  if(p==='/api/premium/founding/roll-call'&&m==='POST'){ if(!needAuth())return;
+    if(typeof body.optIn!=='boolean')
+      return json(res,400,{error:'Choose whether your couple appears on the founding roll-call.'});
+    const name=body.optIn?cleanText(body.name,80):null;
+    if(body.optIn&&!name)
+      return json(res,400,{error:'Give the name to show on the roll-call (for example, your two first names).'});
+    const outcome=tx(()=>{ const me=db.prepare('SELECT couple_id FROM users WHERE id=?').get(user.id);
+      const row=Founding.rowForCouple(db,me?.couple_id);
+      if(!row||row.status!=='active') return null;
+      db.prepare('UPDATE founding_couples SET roll_call_opt_in=?,roll_call_name=?,roll_call_updated_by=? WHERE couple_id=?')
+        .run(body.optIn?1:0,name,user.id,me.couple_id);
+      return Founding.rowForCouple(db,me.couple_id); });
+    if(!outcome) return json(res,403,{error:'The roll-call is for Founding Couples — the first 100 paying couples.'});
+    return json(res,200,{founding:Founding.view(outcome,pubUser(user).premium),
+      note:body.optIn?'You are on the founding roll-call. Either of you can remove your names any time.'
+        :'Removed from the founding roll-call. Your badge and price-lock are unchanged.'}); }
   if(p==='/api/premium/checkout'&&m==='POST'){ if(!needAuth())return;
     const plan=(typeof body.plan==='string'&&Object.hasOwn(PLANS,body.plan))?PLANS[body.plan]:null;
     if(!plan) return json(res,400,{error:'Choose monthly (₦1,000) or yearly (₦10,000).'});
@@ -1472,9 +1501,22 @@ async function api(req,res,url){
       if(mode==='gift'&&!freshPartner) return 'gone';
       if(db.prepare("SELECT COUNT(*) n FROM premium_gifts WHERE payer_id=? AND status='pending_payment'").get(user.id).n>=10)
         return null;
+      // Founding price-lock: a founding couple whose Premium is still
+      // active renews yearly at the locked amount, whatever PLANS says
+      // later. A checkout after a lapse ends the lock (terms) and pays
+      // the current price. Amount is frozen on the gift row either way.
+      let amount=plan.amount;
+      if(plan.id==='yearly'&&me.couple_id){
+        const fRow=Founding.rowForCouple(db,me.couple_id);
+        const meRow=db.prepare('SELECT * FROM users WHERE id=?').get(user.id);
+        const until=premiumUntilFor(meRow);
+        const active=!!(until&&until>new Date().toISOString());
+        amount=Founding.yearlyAmount(fRow,active,plan.amount);
+        if(fRow&&fRow.status==='active'&&!active) Founding.noteLapseIfAny(db,me.couple_id,false);
+      }
       const giftId=db.prepare(`INSERT INTO premium_gifts(couple_id,kind,payer_id,recipient_id,plan,amount,currency,message,reveal,renewal,status,provider)
         VALUES(?,?,?,?,?,?,?,?,?,?,'pending_payment','squad')`)
-        .run(me.couple_id||null,mode,user.id,freshPartner?freshPartner.id:null,plan.id,plan.amount,plan.currency,message,reveal,renewal).lastInsertRowid;
+        .run(me.couple_id||null,mode,user.id,freshPartner?freshPartner.id:null,plan.id,amount,plan.currency,message,reveal,renewal).lastInsertRowid;
       return db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(giftId); });
     if(gift==='gone') return json(res,409,{error:'Connect with your partner first, then you can gift them Premium.'});
     if(!gift) return json(res,429,{error:'Too many unpaid checkouts waiting — cancel one first.'});
@@ -1574,6 +1616,7 @@ async function api(req,res,url){
       if(ev.currency&&ev.currency!=='NGN') return {note:'Currency mismatch.'};
       db.prepare("UPDATE premium_gifts SET status=?,renewal='none',refunded_at=CURRENT_TIMESTAMP,gateway_ref=COALESCE(gateway_ref,?) WHERE id=? AND status='active'")
         .run(ev.kind==='chargeback'?'chargeback':'refunded',ev.gatewayRef||null,g.id);
+      Founding.revokeOnRefund(db,g); // refunded awarding payment: badge + lock end, rank retired
       // Recompute the payer's owned entitlement from REMAINING active
       // gifts — never blindly subtract (stacked periods stay correct).
       if(g.payer_id){
@@ -1617,7 +1660,11 @@ async function api(req,res,url){
     if(!claim.changes) return {note:'Gift already activated.'};
     db.prepare('UPDATE users SET premium_until=? WHERE id=? AND (premium_until IS NULL OR premium_until<?)')
       .run(expires,g.payer_id,expires);
-    return {activated:true,giftId:g.id,expiresAt:expires}; }); }
+    // First successful payment by a connected couple may award founding
+    // status — same transaction, so the 100 cap cannot be oversold.
+    const fRow=Founding.awardOnActivation(db,g);
+    return {activated:true,giftId:g.id,expiresAt:expires,
+      founding:fRow?Founding.view(fRow,true):null}; }); }
     catch(e){ return {note:'Provider reference already used.'}; } };
   if(p==='/api/premium/webhook'&&m==='POST'){
     // Squad signs with the merchant secret key itself (no separate webhook
@@ -1645,7 +1692,7 @@ async function api(req,res,url){
     // Receipt to payer + reveal to recipient, ONLY now that payment has
     // activated the gift — a pending surprise is never emailed about.
     emailAuto.fire(emailAuto.onGiftActivated(db,outcome.giftId));
-    return json(res,200,{ok:true,activated:true,giftId:outcome.giftId,expiresAt:outcome.expiresAt}); }
+    return json(res,200,{ok:true,activated:true,giftId:outcome.giftId,expiresAt:outcome.expiresAt,founding:outcome.founding||null}); }
   // Verify-poll fallback: webhook lost? The payer (returning from Squad
   // checkout) asks us to verify server-side with the merchant secret.
   // Activation goes through applySquadEvent — identical checks to the
@@ -1692,7 +1739,7 @@ async function api(req,res,url){
     if(outcome.activated)
       emailAuto.fire(emailAuto.onGiftActivated(db,outcome.giftId));
     return json(res,200,{ok:true,activated:!!outcome.activated,configured:true,
-      expiresAt:outcome.expiresAt||null,note:outcome.note||null,
+      expiresAt:outcome.expiresAt||null,note:outcome.note||null,founding:outcome.founding||null,
       gift:giftView(db.prepare('SELECT * FROM premium_gifts WHERE id=?').get(g.id),user)}); }
   // --- cover a date / put money toward a goal (pledge tracking; Ayanfe holds no money) ---
   if(p==='/api/contributions'&&m==='GET'){ if(!needCouple())return;
@@ -1774,6 +1821,7 @@ async function api(req,res,url){
       care:careView(user.id),
       emailPreferences:emailAuto.getPrefs(db,user.id),
       premiumGifts:gifts,
+      founding:Founding.view(Founding.rowForCouple(db,user.couple_id),pubUser(user).premium),
       contributions:user.couple_id
         ?db.prepare('SELECT * FROM contributions WHERE couple_id=? OR payer_id=?').all(user.couple_id,user.id)
         :db.prepare('SELECT * FROM contributions WHERE payer_id=?').all(user.id),
@@ -1804,6 +1852,7 @@ async function api(req,res,url){
     db.prepare('DELETE FROM letters WHERE creator_id=?').run(user.id);
     db.prepare('UPDATE premium_gifts SET payer_id=NULL,message=NULL WHERE payer_id=?').run(user.id); // anonymised payment ledger retained
     db.prepare('UPDATE premium_gifts SET recipient_id=NULL WHERE recipient_id=?').run(user.id);
+    db.prepare('UPDATE founding_couples SET payer_id=NULL,roll_call_opt_in=0,roll_call_name=NULL WHERE payer_id=?').run(user.id);
     db.prepare('DELETE FROM contributions WHERE payer_id=?').run(user.id);
     db.prepare('DELETE FROM blocks WHERE blocker_id=? OR blocked_id=?').run(user.id,user.id);
     db.prepare('UPDATE reports SET reporter_id=NULL WHERE reporter_id=?').run(user.id);
