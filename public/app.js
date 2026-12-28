@@ -102,7 +102,7 @@ const isNativeShell=()=>!!window.AyanfeNative||!!window.AYANFE_NATIVE
 const legalUrl=path=>(window.AYANFE_API_BASE||'').replace(/\/$/,'')+path;
 const legalLinksHtml=`<p class="muted"><a href="${legalUrl('/privacy')}" target="_blank" rel="noopener">Privacy Policy</a>
   · <a href="${legalUrl('/terms')}" target="_blank" rel="noopener">Terms of Service</a>
-  · <a href="mailto:support@ayanfe.app">Support: support@ayanfe.app</a> <span>(placeholder until the domain is live)</span></p>`;
+  · <a href="mailto:ayanfe.app@outlook.com">Support: ayanfe.app@outlook.com</a></p>`;
 const TZ_LIST=(()=>{ try{ return Intl.supportedValuesOf('timeZone'); }catch{ return ['Africa/Lagos','Africa/Accra','Africa/Nairobi','Europe/London','Europe/Berlin','America/Toronto','America/New_York','America/Chicago','America/Los_Angeles','America/Sao_Paulo','Asia/Kolkata','Asia/Manila','Australia/Sydney','UTC']; } })();
 const CUR_LIST=['NGN','GHS','KES','ZAR','GBP','USD','EUR','CAD','AUD','INR','BRL','PHP','AED','JPY','CHF','SEK','NZD'];
 const tzOptions=sel=>TZ_LIST.map(t=>`<option ${t===sel?'selected':''}>${esc(t)}</option>`).join('');
@@ -367,7 +367,7 @@ function authView(){ $('#nav').hidden=true;
   daily-question and weekly-review reminders can be changed any time in Us → Email preferences. No spam, nothing sold.</span></span></label>
   <p class="muted">By creating an account you agree to our <a href="${legalUrl('/terms')}" target="_blank" rel="noopener">Terms of Service</a>
   and <a href="${legalUrl('/privacy')}" target="_blank" rel="noopener">Privacy Policy</a>.
-  Support: <a href="mailto:support@ayanfe.app">support@ayanfe.app</a> (placeholder until the domain is live).</p></div>
+  Support: <a href="mailto:ayanfe.app@outlook.com">ayanfe.app@outlook.com</a>.</p></div>
   <button id="authBtn" type="submit">Create our home</button></form>
   <p class="muted"><a href="#" onclick="toggleAuth(event)" id="toggle">Already have an account? Log in</a>
   · <a href="#" onclick="forgotPassword(event)">Forgot password?</a></p>
@@ -1148,14 +1148,14 @@ async function updateNotifBtn(){ const box=$('#notifBox'); if(!box)return;
     const n=await pushDeviceCount();
     set(`<p role="status"><span class="pill">Notifications on for this device 🔔</span></p>
     <p class="muted" role="status">Your subscription is saved${n!=null?` — ${n} device${n===1?'':'s'} subscribed in total`:''}.
-    ${cfg&&cfg.webPushConfigured?'Discreet notifications are live for this device.':'Discreet notifications switch on with our launch sending setup; until then nothing is sent and nothing is faked.'}
+    ${cfg&&cfg.webPushConfigured?'Discreet notifications are live for this device.':'Your subscription is saved for discreet notifications.'}
     ${n!=null&&n>1?'To turn off another device, open Ayanfe on that device and turn it off there.':''}</p>
     <button type="button" class="small ghost-dark" id="notifBtn" onclick="disableNotifications()">Turn off on this device</button>`);
     return; }
   if(cfg&&!cfg.vapidPublicKey){
     const n=await pushDeviceCount();
-    set(`<button type="button" class="small" id="notifBtn" disabled>Notifications coming soon 🔔</button>
-    <p class="muted" role="status">Push is being wired up — your home is saved and there is nothing for you to do yet.
+    set(`<button type="button" class="small" id="notifBtn" disabled>Notifications on this device 🔔</button>
+    <p class="muted" role="status">Email reminders below keep you close meanwhile.
     ${n?`You already have ${n} device${n===1?'':'s'} subscribed from before. `:''}Email reminders below work meanwhile.</p>`);
     return; }
   set(`<button type="button" class="small" id="notifBtn" onclick="enableNotifications()">Turn on notifications 🔔</button>
