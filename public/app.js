@@ -279,7 +279,7 @@ async function boot(){ const main=$('#app'); if(main) main.tabIndex=-1;
   render();
   checkPremiumReturn().catch(()=>{});
   try{ window.AyanfeNative&&window.AyanfeNative.onReady&&window.AyanfeNative.onReady(); }catch{} }
-const TAB_LABELS={today:'Today',goals:'Goals',dates:'Dates',letters:'Letters',ludo:'Ludo',care:'Care',us:'Us'};
+const TAB_LABELS={today:'Today',goals:'Goals',dates:'Dates',letters:'Letters',ludo:'Games',care:'Care',us:'Us'};
 function render(){ clearInterval(pollTimer); nextGen();
   const skip=document.querySelector('.skip');
   if(skip){ const loggedIn=!!(ME&&ME.user);
@@ -287,7 +287,7 @@ function render(){ clearInterval(pollTimer); nextGen();
     skip.textContent=loggedIn?'Skip to menu':'Skip to sign in'; }
   document.title=(ME&&ME.user?TAB_LABELS[TAB]+' · ':'')+'Ayanfe — for the one you chose';
   if(!ME.user) return authView();
-  const tabs=[['today','☀','Today'],['goals','◎','Goals'],['dates','♥','Dates'],['letters','💌','Letters'],['ludo','🎲','Ludo'],['care','🌙','Care'],['us','À','Us']];
+  const tabs=[['today','☀','Today'],['goals','◎','Goals'],['dates','♥','Dates'],['letters','💌','Letters'],['ludo','🎲','Games'],['care','🌙','Care'],['us','À','Us']];
   const nav=$('#nav'); nav.hidden=false;
   nav.setAttribute('aria-label','Main');
   nav.innerHTML=tabs.map(([id,icon,label])=>`<button type="button" class="${TAB===id?'on':''}" ${TAB===id?'aria-current="page"':''} aria-label="${label}" onclick="go('${id}')"><span aria-hidden="true">${icon}</span><span>${label}</span></button>`).join('');
@@ -442,8 +442,10 @@ async function todayView(){ if(needPartner())return; const gen=GEN;
     ${d.partnerAnswer?`<h3>${esc(partnerName())} said</h3><p class="big">“${esc(d.partnerAnswer)}”</p>`
       :`<p class="muted">${d.partnerAnswered?esc(partnerName())+' has answered — your turn to unlock both.':'Waiting for '+esc(partnerName())+' to answer too. Both answer, then reveal.'}</p>`}
     </div>
-    <div class="card"><h2>Tonight?</h2><p>One game of Ludo settles who makes tea.</p>
-    <button type="button" class="small" onclick="go('ludo')">Play Ludo 🎲</button>
+    <div class="card"><h2>Tonight?</h2><p>Ludo, Shed &amp; Spark or Word Arch — one game settles who makes tea.</p>
+    <button type="button" class="small" onclick="window._gameKind='ludo';go('ludo')">Play Ludo 🎲</button>
+    <button type="button" class="small" onclick="window._gameKind='cards';go('ludo')">Shed &amp; Spark 🃏</button>
+    <button type="button" class="small" onclick="window._gameKind='words';go('ludo')">Word Arch 🔤</button>
     <button type="button" class="small" onclick="go('letters')">Send a letter 💌</button></div>`;
     window._myAnswer=d.myAnswer||'';
     focusHeading(true);
@@ -624,7 +626,9 @@ function pieceCell(player,progress,idx){
   if(progress===56) return [7,7];
   if(progress>50) return player===0?[7,progress-50]:[7,14-(progress-50)];
   return TRACK[(STARTS[player]+progress)%52]; }
-async function ludoView(){ if(needPartner())return; const gen=GEN;
+async function ludoView(){ const kind=window._gameKind||'ludo';
+  if(kind==='cards'||kind==='words') return coupleGameView(kind);
+  if(needPartner())return; const gen=GEN;
   $('#app').innerHTML=loadingHtml('Setting up our board…');
   let d,h; try{ [d,h]=await Promise.all([api('/api/ludo/current'),api('/api/ludo/history').catch(()=>null)]); }
   catch(e){ if(isGen(gen))$('#app').innerHTML=errorHtml(e.message); return; }
@@ -699,7 +703,7 @@ function drawLudo(g){ window._game=g;
       if(el){ if(el.id==='ludoStatus') el.tabIndex=-1; el.focus({preventScroll:true}); } }
     window._ludoHadFocus=false;
     if(Math.abs(window.scrollY-scrollY)>2) window.scrollTo(0,scrollY); };
-  if(!g){ $('#app').innerHTML=header()+`<div class="card"><h2>Ludo, but romantic 🎲💌</h2>
+  if(!g){ $('#app').innerHTML=header()+gamesNav()+`<div class="card"><h2>Ludo, but romantic 🎲💌</h2>
     <p>Two phones, one board, real rules — and lines like “you captured my piece, but you already captured my heart.”</p>
     ${stakePicker('stake')}<button type="button" onclick="newGame('stake')">Start a game vs ${esc(partnerName())}</button></div>`+historyHtml();
     restoreTaunt(); focusHeading(); return; }
@@ -726,7 +730,7 @@ function drawLudo(g){ window._game=g;
   const diceFace=['⚀','⚁','⚂','⚃','⚄','⚅'];
   const cat=window._lineCat||'flirty';
   const winnerName=g.winnerId===ME.user.id?'You':partnerName();
-  $('#app').innerHTML=header()+`
+  $('#app').innerHTML=header()+gamesNav()+`
   ${s.winner!==null?`<div class="card gift-reveal hearts"><div class="seal-sm" aria-hidden="true">À</div>
     <h2>${g.winnerId===ME.user.id?'You win, my champion 🏆💌':esc(partnerName())+' wins 🏆💌'}</h2>
     <p class="big">${g.winnerId===ME.user.id
@@ -799,6 +803,234 @@ window.saveGameMemory=async()=>{ const note=prompt('One line to remember this ni
   try{ await post('/api/ludo/save-memory',{note});
   window._history=await api('/api/ludo/history').catch(()=>window._history);
   toast('Saved to Memories 💌'); drawLudo(window._game); }catch(e){ toast(e.message); } };
+
+
+// ---------- Shed & Spark + Word Arch ----------
+const GAME_LABELS={ludo:'Ludo 🎲',cards:'Shed & Spark 🃏',words:'Word Arch 🔤'};
+function gamesNav(){ const kind=window._gameKind||'ludo';
+  return `<div class="card games-nav"><h2>Our games</h2><div class="row chips" role="group" aria-label="Choose a game">
+  ${Object.entries(GAME_LABELS).map(([k,label])=>
+    `<button type="button" class="small ${k===kind?'':'ghost-dark'}" aria-pressed="${k===kind}" onclick="switchGame('${k}')">${label}</button>`).join('')}
+  </div></div>`; }
+window.switchGame=kind=>{ window._gameKind=kind; window._placed=[]; window._selTile=null;
+  window._exchangeSel=[]; render(); };
+async function coupleGameView(kind){ if(needPartner())return; const gen=GEN;
+  $('#app').innerHTML=loadingHtml('Setting up our game…');
+  let d,h; try{ [d,h]=await Promise.all([api(`/api/games/${kind}/current`),
+    api(`/api/games/${kind}/history`).catch(()=>null)]); }
+  catch(e){ if(isGen(gen))$('#app').innerHTML=errorHtml(e.message); return; }
+  if(!isGen(gen)||TAB!=='ludo')return;
+  window._gHistory=h; drawCoupleGame(kind,d.game);
+  window._pollBusy=false; window._pollFails=0;
+  pollTimer=setInterval(async()=>{ if(TAB!=='ludo'||!isGen(gen))return clearInterval(pollTimer);
+    if(window._ludoBusy||window._pollBusy||document.hidden) return;
+    window._pollBusy=true;
+    try{ const nd=await api(`/api/games/${kind}/current`);
+      window._pollFails=0;
+      if(TAB!=='ludo'||!isGen(gen))return;
+      if(JSON.stringify(nd.game)!==JSON.stringify(window._cgame)){
+        const nh=await api(`/api/games/${kind}/history`).catch(()=>window._gHistory);
+        window._gHistory=nh;
+        if(TAB==='ludo'&&isGen(gen)) drawCoupleGame(kind,nd.game); } }
+    catch{ window._pollFails=(window._pollFails||0)+1; }
+    finally{ window._pollBusy=false; } },3000); }
+function gameHistoryHtml(kind){ const h=window._gHistory; if(!h||!h.played) return '';
+  const scoreText=g=>kind==='words'&&g.score?`(${g.score.points.join('–')})`
+    :kind==='cards'&&g.score?`(hand values ${g.score.handValues.join('–')})`:'';
+  return `<div class="card"><h2>Our ${esc(GAME_LABELS[kind].replace(/ [^ ]+$/,''))} library 🏆</h2>
+  <p><span class="pill">${h.played} game${h.played>1?'s':''} finished</span>
+  <span class="pill">You ${h.wins[ME.user.id]||0} — ${h.wins[ME.partner.id]||0} ${esc(partnerName())}</span>
+  ${h.winStreak&&h.winStreak.count>1?`<span class="pill">🔥 ${esc(h.winStreak.whoName)} on a ${h.winStreak.count}-win streak</span>`:''}</p>
+  ${h.games.slice(0,8).map(g=>`<p class="muted">${g.finishedAt?new Date(g.finishedAt).toLocaleDateString():''} ·
+    ${g.draw?'A perfect draw':`<b>${esc(g.winnerName)}</b> won`} ${scoreText(g)}
+    ${g.stake?`· stake: ${esc(g.stake)}`:''}${g.rematchOf?' · rematch':''}</p>`).join('')}
+  ${h.memories?.length?`<h3>Saved memories 💌</h3>${h.memories.slice(0,5).map(mo=>
+    `<p class="muted"><b>${esc(mo.title)}</b><br>${esc(mo.body||'')}</p>`).join('')}`:''}</div>`; }
+function linesHtml(kind,g){ const cat=window._lineCat||'flirty';
+  return `<h3>Say it romantically 💌</h3>
+  <div class="row chips">${Object.keys(META.romanticLines).map(c=>
+    `<button type="button" class="small ${c===cat?'':'ghost-dark'}" aria-pressed="${c===cat}" data-cat="${esc(c)}" onclick="window._lineCat=this.dataset.cat;drawCoupleGame('${kind}',window._cgame)">${esc(c)}</button>`).join('')}</div>
+  <div>${META.romanticLines[cat].map((line,i)=>
+    `<button type="button" class="small line-chip" data-cat="${esc(cat)}" onclick="sendGameLine('${kind}',this.dataset.cat,${i})">“${esc(line)}”</button>`).join('')}</div>
+  <form class="row" onsubmit="event.preventDefault();sendGameTaunt('${kind}')">
+    <div><label for="gtaunt" class="sr-only">Write your own romantic line</label>
+    <input id="gtaunt" maxlength="200" autocomplete="off" autocapitalize="sentences" placeholder="Or write your own line…"></div>
+    <button type="submit" class="small" style="flex:0 0 auto">Send</button></form>
+  ${(g.messages||[]).slice(-8).map(t=>`<p class="muted">💌 ${esc(t.by)}: “${esc(t.text)}”</p>`).join('')}`; }
+function finishedHtml(kind,g,scoreLine){ const s=g.state;
+  const iWon=g.winnerId===ME.user.id;
+  return `<div class="card gift-reveal hearts"><div class="seal-sm" aria-hidden="true">À</div>
+  <h2>${g.draw?'A perfect draw 🏆💌':iWon?'You win, my champion 🏆💌':esc(partnerName())+' wins 🏆💌'}</h2>
+  <p class="big">${g.draw?'Perfectly matched, as always.'
+    :iWon?'You won the game. You already had the heart — now you have both.'
+    :'Defeated by my own love. There are worse fates, and none of them look this good.'}</p>
+  ${g.stake?`<p><span class="pill">Stake: ${esc(g.stake)}</span></p>`:''}
+  <p class="muted">${esc(scoreLine)}</p>
+  ${g.rematch?(g.rematch.requestedBy===ME.user.id
+    ?`<p class="muted">Rematch asked — waiting for ${esc(partnerName())} to accept. Loser goes first.</p>`
+    :`<p class="big">${esc(partnerName())} wants a rematch 💌</p>
+      ${g.rematch.stake?`<p class="muted">Stake: ${esc(g.rematch.stake)} · loser goes first</p>`:''}
+      <div class="row"><button type="button" onclick="acceptGameRematch('${kind}')">Accept rematch ♥</button>
+      <button type="button" class="small" onclick="declineGameRematch('${kind}')">Not tonight</button></div>`)
+  :`<div>${stakePicker(kind+'RematchStake',g.stake)}</div>
+    <button type="button" onclick="askGameRematch('${kind}')">Rematch — loser goes first</button>
+    <div>${stakePicker(kind+'FreshStake','')}</div>
+    <button type="button" class="small" onclick="newCoupleGame('${kind}','${kind}FreshStake')">Start a fresh game instead</button>`}
+  <button type="button" class="small" onclick="saveCoupleGameMemory('${kind}')">Save this night to Memories 💌</button></div>`; }
+const SUIT_ICON={arch:'⌒',star:'★',moon:'☾',heart:'♥',spark:'✦'};
+function cardHtml(c,opts={}){ return `<button type="button" class="play-card suit-${esc(c.suit)} ${opts.legal?'legal':''} ${opts.selected?'selected':''}"
+  ${opts.onclick?`onclick="${opts.onclick}"`:'disabled'}
+  aria-label="${esc(c.suit==='spark'?'Spark, wild card':c.n+' of '+c.suit+'s')}${opts.legal?', playable':''}">
+  <span class="card-n">${c.suit==='spark'?'✦':c.n}</span><span class="card-suit">${SUIT_ICON[c.suit]||''} ${esc(c.suit)}</span></button>`; }
+function drawCards(g){ const s=g.state, myTurn=s.turn===g.myPlayer&&s.winner===null;
+  const oppCount=s.handCounts[1-g.myPlayer];
+  return `${s.winner!==null?finishedHtml('cards',g,
+    `Final hand values: ${g.score.handValues.join(' – ')} (lower is better).`):''}
+  <div class="card"><h2>Shed &amp; Spark 🃏</h2>
+  ${g.stake?`<p><span class="pill">Playing for: ${esc(g.stake)}</span></p>`:''}
+  <p role="status" aria-live="polite">${s.winner!==null?'Game finished — saved to your library below.'
+    :myTurn?(s.pendingDraw?`Pick ${s.pendingDraw} is on you — answer with a 2 or 5, or draw.`
+      :'Your turn — match the suit or number, my love.')
+    :esc(partnerName())+"'s turn… (this page updates itself)"}</p>
+  <div class="cards-table">
+    <div><p class="muted">${esc(partnerName())}: ${oppCount} card${oppCount===1?'':'s'}</p>
+    <div class="card-backs" aria-hidden="true">${'🂠'.repeat(Math.min(oppCount,10))}</div></div>
+    <div class="cards-centre"><div><p class="muted">Top card · ${esc(s.activeSuit)}s active</p>
+      ${cardHtml(s.top)}</div>
+      <div><p class="muted">Deck: ${s.deckCount}</p>
+      <button type="button" class="play-card back" ${myTurn?'':'disabled'} onclick="gameAction('cards',{type:'draw'})"
+        aria-label="Draw ${s.pendingDraw?s.pendingDraw+' cards':'a card'}">🂠<span class="card-suit">draw${s.pendingDraw?' '+s.pendingDraw:''}</span></button></div>
+    </div>
+    <div><p class="muted">Your hand (${s.myHand.length})</p>
+    <div class="hand">${s.myHand.map(c=>cardHtml(c,{
+      legal:myTurn&&s.legalCards.includes(c.id),
+      onclick:myTurn&&s.legalCards.includes(c.id)?`playCard('${c.id}')`:null})).join('')}</div></div>
+  </div>
+  <p class="muted">1 plays again · 2 pick two · 5 pick three · 8 skip · 14 Market · ✦ Spark is wild, name the suit. First to shed every card wins.</p>
+  ${s.winner===null?`<div class="row"><button type="button" class="small" onclick="newCoupleGame('cards',null,true)">New game</button>
+  <button type="button" class="small" onclick="concedeGame('cards')">Concede</button></div>`:''}
+  ${linesHtml('cards',g)}
+  <div class="log" tabindex="0" role="region" aria-label="Game log">${s.log.slice(-8).map(line=>
+    esc(String(line).replace(/^Player (\d)\b/,(m,n)=>+n-1===g.myPlayer?'You':partnerName()))).join('<br>')}</div></div>`; }
+function drawWords(g){ const s=g.state, myTurn=s.turn===g.myPlayer&&s.winner===null;
+  const placed=window._placed||[];
+  const placedAt={}; placed.forEach((p,i)=>placedAt[p.r+','+p.c]={...p,i});
+  let board='';
+  for(let r=0;r<11;r++)for(let c=0;c<11;c++){
+    const cell=s.board[r][c], fresh=placedAt[r+','+c];
+    const prem=s.premium[r+','+c];
+    board+=`<button type="button" class="wcell ${prem?'prem-'+prem:''} ${cell?'filled':''} ${fresh?'fresh':''} ${r===5&&c===5?'centre':''}"
+      ${myTurn&&!cell?'':'disabled'} onclick="tapWordCell(${r},${c})"
+      aria-label="${cell?esc(cell.l.toUpperCase())+' tile':fresh?'Placed '+esc(fresh.letter.toUpperCase())+', tap to remove':'Empty square '+(r+1)+','+(c+1)+(prem?', '+prem:'')}">
+      ${cell?`<span class="wtile ${cell.blank?'blank':''}">${esc(cell.l.toUpperCase())}<sub>${cell.blank?0:s.values[cell.l]}</sub></span>`
+        :fresh?`<span class="wtile fresh-tile">${esc(fresh.letter.toUpperCase())}<sub>${fresh.blank?0:s.values[fresh.letter]}</sub></span>`
+        :`<span class="prem-label">${r===5&&c===5?'⌒':prem||''}</span>`}</button>`; }
+  const rackUsed=new Set(placed.map(p=>p.rackIndex));
+  return `${s.winner!==null?finishedHtml('words',g,
+    `Final score: ${s.scores.join(' – ')}.`):''}
+  <div class="card"><h2>Word Arch 🔤</h2>
+  ${g.stake?`<p><span class="pill">Playing for: ${esc(g.stake)}</span></p>`:''}
+  <p><span class="pill">You ${s.scores[g.myPlayer]}</span>
+  <span class="pill">${esc(partnerName())} ${s.scores[1-g.myPlayer]}</span>
+  <span class="pill">Bag: ${s.bagCount}</span></p>
+  <p role="status" aria-live="polite">${s.winner!==null?'Game finished — saved to your library below.'
+    :myTurn?'Your turn — tap a tile, then a square. First word covers the centre ⌒.'
+    :esc(partnerName())+"'s turn… (this page updates itself)"}
+  ${s.lastMove&&s.lastMove.words?.length?`<span class="muted">Last: ${esc(s.lastMove.words.join(' + ').toUpperCase())} for ${s.lastMove.score}.</span>`:''}</p>
+  <div class="wboard" role="group" aria-label="Word Arch board">${board}</div>
+  <div><p class="muted">Your rack — tap a tile, then the board. Tap placed tiles to take them back.</p>
+  <div class="rack">${s.myRack.map((t,i)=>`<button type="button" class="wtile rack-tile ${window._selTile===i?'selected':''} ${rackUsed.has(i)?'used':''}"
+    ${myTurn&&!rackUsed.has(i)?'':'disabled'} onclick="selectTile(${i})"
+    aria-label="Tile ${t==='?'?'blank':t.toUpperCase()}">${t==='?'?'✦':esc(t.toUpperCase())}<sub>${t==='?'?0:s.values[t]}</sub></button>`).join('')}</div></div>
+  ${myTurn?`<div class="row">
+    <button type="button" ${placed.length?'':'disabled'} onclick="submitWord()">Play word</button>
+    <button type="button" class="small" ${placed.length?'':'disabled'} onclick="window._placed=[];drawCoupleGame('words',window._cgame)">Clear</button>
+    <button type="button" class="small" onclick="gameAction('words',{type:'pass'})">Pass</button></div>
+  <div class="row"><div><label for="exchangeLetters">Exchange tiles (letters, ? for blank)</label>
+    <input id="exchangeLetters" maxlength="7" autocomplete="off" autocapitalize="characters" placeholder="e.g. QZ?"></div>
+    <button type="button" class="small" style="flex:0 0 auto" onclick="exchangeTiles()">Exchange</button></div>`:''}
+  <p class="muted">Every word formed must be a real dictionary word. DW/TW multiply the word, DL/TL the letter. All 7 tiles in one play: +35.</p>
+  ${s.winner===null?`<div class="row"><button type="button" class="small" onclick="newCoupleGame('words',null,true)">New game</button>
+  <button type="button" class="small" onclick="concedeGame('words')">Concede</button></div>`:''}
+  ${linesHtml('words',g)}
+  <div class="log" tabindex="0" role="region" aria-label="Game log">${s.log.slice(-8).map(line=>
+    esc(String(line).replace(/^Player (\d)\b/,(m,n)=>+n-1===g.myPlayer?'You':partnerName()))).join('<br>')}</div></div>`; }
+function drawCoupleGame(kind,g){ window._cgame=g;
+  const taunt=$('#gtaunt'), tauntVal=taunt?taunt.value:'';
+  if(!g){ $('#app').innerHTML=header()+gamesNav()+`<div class="card">
+    <h2>${kind==='cards'?'Shed &amp; Spark 🃏':'Word Arch 🔤'}</h2>
+    <p>${kind==='cards'
+      ?'Our own shedding card game: match suit or number, drop pick-twos and Markets on your love, shed every card first.'
+      :'Our own tile-word game on an 11×11 arch board: real dictionary words, premium squares, seven tiles each.'}</p>
+    ${stakePicker(kind+'Stake')}
+    <button type="button" onclick="newCoupleGame('${kind}','${kind}Stake')">Start a game vs ${esc(partnerName())}</button></div>`
+    +gameHistoryHtml(kind); focusHeading(); return; }
+  $('#app').innerHTML=header()+gamesNav()+
+    (kind==='cards'?drawCards(g):drawWords(g))+gameHistoryHtml(kind);
+  const t=$('#gtaunt'); if(t&&tauntVal) t.value=tauntVal;
+  focusHeading(); }
+window.newCoupleGame=(kind,stakeId,fresh)=>{ if(fresh&&!confirm('Start a fresh game? This ends the current game for both of you.'))return;
+  return ludoAction(async()=>{ try{
+    const d=await post(`/api/games/${kind}`,{stake:stakeId?($('#'+stakeId)?.value||''):'',fresh:!!fresh});
+    window._placed=[]; window._selTile=null;
+    window._gHistory=await api(`/api/games/${kind}/history`).catch(()=>window._gHistory);
+    drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } }); };
+window.gameAction=(kind,body)=>ludoAction(async()=>{ try{
+  const d=await post(`/api/games/${kind}/action`,body);
+  window._placed=[]; window._selTile=null;
+  if(d.game.state.winner!==null)
+    window._gHistory=await api(`/api/games/${kind}/history`).catch(()=>window._gHistory);
+  drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.playCard=cardId=>{ const card=(window._cgame?.state.myHand||[]).find(c=>c.id===cardId);
+  let suit;
+  if(card&&card.suit==='spark'){
+    suit=(prompt('Spark! Name the suit: arch, star, moon or heart','heart')||'').trim().toLowerCase();
+    if(!['arch','star','moon','heart'].includes(suit)){ toast('Name a suit: arch, star, moon or heart.'); return; } }
+  return gameAction('cards',{type:'play',cardId,suit}); };
+window.concedeGame=kind=>{ if(!confirm('Concede this game to your love?'))return;
+  return gameAction(kind,{type:'concede'}); };
+window.selectTile=i=>{ window._selTile=window._selTile===i?null:i;
+  drawCoupleGame('words',window._cgame); };
+window.tapWordCell=(r,c)=>{ const g=window._cgame; if(!g)return;
+  window._placed=window._placed||[];
+  const existing=window._placed.findIndex(p=>p.r===r&&p.c===c);
+  if(existing>=0){ window._placed.splice(existing,1); drawCoupleGame('words',g); return; }
+  const i=window._selTile;
+  if(i===null||i===undefined){ toast('Tap one of your tiles first, my love.'); return; }
+  const tile=g.state.myRack[i]; let letter=tile, blank=false;
+  if(tile==='?'){ letter=(prompt('Blank tile — which letter does it become?','A')||'').trim().toLowerCase();
+    if(!/^[a-z]$/.test(letter)){ toast('One letter, a-z.'); return; } blank=true; }
+  window._placed.push({r,c,letter,blank,rackIndex:i});
+  window._selTile=null; drawCoupleGame('words',g); };
+window.submitWord=()=>gameAction('words',{type:'play',
+  placements:(window._placed||[]).map(({r,c,letter,blank})=>({r,c,letter,blank}))});
+window.exchangeTiles=()=>{ const raw=($('#exchangeLetters')?.value||'').toLowerCase().replace(/[^a-z?]/g,'');
+  if(!raw){ toast('Type the letters to exchange.'); return; }
+  return gameAction('words',{type:'exchange',letters:[...raw]}); };
+window.sendGameLine=(kind,category,index)=>ludoAction(async()=>{ try{
+  const d=await post(`/api/games/${kind}/line`,{category,index});
+  drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.sendGameTaunt=kind=>ludoAction(async()=>{ const text=$('#gtaunt')?.value||'';
+  if(!text.trim())return;
+  try{ const d=await post(`/api/games/${kind}/line`,{text});
+    drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.askGameRematch=kind=>ludoAction(async()=>{ try{
+  const d=await post(`/api/games/${kind}/rematch`,
+    {stake:$('#'+kind+'RematchStake')?.value||'',loserFirst:true});
+  toast(d.note); drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.acceptGameRematch=kind=>ludoAction(async()=>{ try{
+  const d=await post(`/api/games/${kind}/rematch/accept`);
+  window._placed=[]; toast('Rematch on. Loser goes first — show them mercy, or don\'t. 💌');
+  drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.declineGameRematch=kind=>ludoAction(async()=>{ try{
+  const d=await post(`/api/games/${kind}/rematch/decline`);
+  toast(d.note); drawCoupleGame(kind,d.game); }catch(e){ toast(e.message); } });
+window.saveCoupleGameMemory=kind=>{ const note=prompt('One line to remember this night by (optional):');
+  if(note===null) return;
+  return ludoAction(async()=>{ try{ await post(`/api/games/${kind}/save-memory`,{note});
+    window._gHistory=await api(`/api/games/${kind}/history`).catch(()=>window._gHistory);
+    toast('Saved to Memories 💌'); drawCoupleGame(kind,window._cgame);
+  }catch(e){ toast(e.message); } }); };
 
 // ---------- Care ----------
 async function careView(){ const gen=GEN;

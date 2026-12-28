@@ -179,3 +179,37 @@ button{font-family:Outfit,system-ui,sans-serif}
 @media (forced-colors:active){
   .choice.pref input{forced-color-adjust:auto}
 }
+
+/* Shed & Spark cards + Word Arch board */
+.games-nav h2{margin-bottom:8px}
+.cards-table{display:grid;gap:14px}
+.cards-centre{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+.hand{display:flex;gap:8px;flex-wrap:wrap}
+.play-card{width:72px;height:100px;border-radius:12px;border:2px solid #6d1f3c;background:#fff8ee;color:#3a1024;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;cursor:pointer;
+  box-shadow:0 3px 8px #0003;font:inherit;padding:6px}
+.play-card:disabled{cursor:default;opacity:.92}
+.play-card.legal{outline:3px solid #d9a441;animation:pulse 1s infinite}
+.play-card.back{background:#6d1f3c;color:#f7e8c9;font-size:30px}
+.card-n{font-size:28px;font-weight:800;line-height:1}
+.card-suit{font-size:12px;text-transform:capitalize}
+.suit-heart{color:#b01e46}.suit-star{color:#9a6a00}.suit-moon{color:#2a5ac2}.suit-arch{color:#1e7a4f}.suit-spark{color:#7a1fa2}
+.card-backs{font-size:26px;letter-spacing:2px;color:#6d1f3c}
+.wboard{display:grid;grid-template-columns:repeat(11,1fr);gap:1px;background:#e3cdb4;
+  border:3px solid #6d1f3c;border-radius:12px;overflow:hidden;aspect-ratio:1;max-width:560px}
+.wcell{aspect-ratio:1;border:0;background:#fdf6e9;display:grid;place-items:center;padding:0;margin:0;
+  min-height:0;cursor:pointer;font:inherit}
+.wcell:disabled{cursor:default}
+.wcell.prem-DW{background:#f3c6d3}.wcell.prem-TW{background:#e58aa5}
+.wcell.prem-DL{background:#c6dcf3}.wcell.prem-TL{background:#8ab4e5}
+.wcell.centre{background:#f7e3ae}
+.prem-label{font-size:9px;font-weight:700;color:#6d1f3c;opacity:.75}
+.wtile{display:grid;place-items:center;width:92%;height:92%;border-radius:4px;background:#f2d492;
+  color:#3a1024;font-weight:800;font-size:clamp(10px,3.4vw,18px);box-shadow:inset 0 -2px 0 #c9a24b;position:relative}
+.wtile sub{font-size:8px;font-weight:700;position:absolute;right:2px;bottom:1px}
+.wtile.blank{color:#7a1fa2}.wtile.fresh-tile{outline:2px solid #d9a441}
+.rack{display:flex;gap:6px;flex-wrap:wrap}
+.rack-tile{width:44px;height:44px;border:2px solid #c9a24b;cursor:pointer;font:inherit}
+.rack-tile.selected{outline:3px solid #6d1f3c;transform:translateY(-3px)}
+.rack-tile.used{opacity:.35}
+.rack-tile:disabled{cursor:default}
