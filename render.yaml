@@ -1,7 +1,8 @@
-# Ayanfe — Render Blueprint (TESTING deploy; Alonge approved 21 Dec 2026)
-# Free tier warning: disk is ephemeral and the service sleeps — SQLite data
-# (accounts, letters, Ludo games) can vanish on redeploy/restart. Testing only.
-# Real couples need a VPS with a persistent disk, or the Postgres swap.
+# Ayanfe — Render Blueprint.
+# Production data lives in Supabase Postgres via DATABASE_URL (pooled
+# connection string, set in the Render dashboard — never committed).
+# Without DATABASE_URL the app falls back to ephemeral SQLite: testing only,
+# data can vanish on redeploy/restart. Free tier still sleeps.
 services:
   - type: web
     name: ayanfe-app
@@ -10,7 +11,7 @@ services:
     # SQLite is single-writer/single-file: NEVER scale this past 1 instance
     # or each instance gets its own divergent database.
     numInstances: 1
-    buildCommand: "true"          # zero dependencies, nothing to build
+    buildCommand: npm install --omit=dev   # pg driver for Postgres
     startCommand: node server.js
     healthCheckPath: /healthz
     envVars:
@@ -25,7 +26,11 @@ services:
       - key: TRUST_PROXY
         value: "1"
       - key: DATA_DIR
-        value: /tmp/ayanfe-data   # ephemeral on free tier — testing only
+        value: /tmp/ayanfe-data   # SQLite fallback only; ignored with DATABASE_URL
+      # Supabase pooled connection string (Transaction pooler, port 6543).
+      # Paste in Render dashboard; schema auto-applies on first boot.
+      - key: DATABASE_URL
+        sync: false
       - key: SEED_DEMO
         value: "1"                # demo couple, KNOWN passwords; set 0 for real users
       # Password-reset links are built only from APP_ORIGIN (never Host):
@@ -38,3 +43,26 @@ services:
       #   sync: false
       # - key: SQUAD_WEBHOOK_SECRET
       #   sync: false
+      # Phase 1 keys (26 Dec): add values in Render dashboard, never commit.
+      # Resend: EMAIL_PROVIDER=resend + RESEND_API_KEY + EMAIL_FROM
+      # (onboarding@resend.dev until ayanfe.app verified in Resend).
+      # Web push: node scripts/gen-vapid.js once -> VAPID_* trio.
+      # FCM: FCM_PROJECT_ID=ayanfe-fa8de + FCM_SERVICE_ACCOUNT_JSON.
+      - key: EMAIL_PROVIDER
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_UNSUB_SECRET
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: FCM_PROJECT_ID
+        sync: false
+      - key: FCM_SERVICE_ACCOUNT_JSON
+        sync: false
