@@ -3,6 +3,8 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { openDatabase } = require('./lib/db');
 const Ludo = require('./lib/ludo');
+const Cards = require('./lib/cards'); // Shed & Spark
+const Words = require('./lib/words'); // Word Arch
 const C = require('./lib/content');
 const mailer = require('./lib/mailer');
 const emailAuto = require('./lib/email-automation'); // consent/dedupe/triggers/scheduler
@@ -332,7 +334,7 @@ async function dissolveCouple(coupleId){ if(!coupleId) return; return (await tx(
   (await db.prepare("UPDATE premium_gifts SET status='cancelled',renewal='none' WHERE couple_id=? AND status='pending_payment'").run(coupleId));
   const goalIds=(await db.prepare('SELECT id FROM goals WHERE couple_id=?').all(coupleId)).map(g=>g.id);
   for(const gid of goalIds) (await db.prepare('DELETE FROM goal_checkins WHERE goal_id=?').run(gid));
-  for(const t of ['goals','weekly_reviews','date_plans','daily_answers','ludo_games','memories'])
+  for(const t of ['goals','weekly_reviews','date_plans','daily_answers','ludo_games','couple_games','memories'])
     (await db.prepare(`DELETE FROM ${t} WHERE couple_id=?`).run(coupleId));
   (await db.prepare('UPDATE premium_gifts SET couple_id=NULL WHERE couple_id=?').run(coupleId));
   (await db.prepare('UPDATE contributions SET couple_id=NULL WHERE couple_id=?').run(coupleId));
@@ -508,6 +510,10 @@ async function api(req,res,url){
         activePremium:(await db.prepare("SELECT COUNT(*) n FROM premium_gifts WHERE status='active'").get()).n,
         openReports:(await db.prepare("SELECT COUNT(*) n FROM reports WHERE status='open'").get()).n,
         openSupport:(await db.prepare("SELECT COUNT(*) n FROM support_requests WHERE status='open'").get()).n,
+        gamesFinished:(await db.prepare("SELECT COUNT(*) n FROM ludo_games WHERE status='finished'").get()).n
+          +(await db.prepare("SELECT COUNT(*) n FROM couple_games WHERE status='finished'").get()).n,
+        gamesPlaying:(await db.prepare("SELECT COUNT(*) n FROM ludo_games WHERE status='playing'").get()).n
+          +(await db.prepare("SELECT COUNT(*) n FROM couple_games WHERE status='playing'").get()).n,
         unread:(await db.prepare('SELECT COUNT(*) n FROM admin_notifications WHERE read_at IS NULL').get()).n};
       return json(res,200,{counts,notifications:rows,support}); }
     if(p==='/api/admin/notifications/read'&&m==='POST'){
@@ -580,6 +586,7 @@ async function api(req,res,url){
   if(p==='/api/meta'&&m==='GET') return json(res,200,{cities:C.CITIES,categories:C.GOAL_CATEGORIES,
     goalTemplates:C.GOAL_TEMPLATES,letterTemplates:C.LETTER_TEMPLATES,dateJar:C.DATE_JAR,
     plans:Object.values(PLANS),founding:(await Founding.offerView(db)),romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,
+    games:[{kind:'ludo',label:'Ludo'},{kind:'cards',label:'Shed & Spark'},{kind:'words',label:'Word Arch'}],
     gift:{modes:['us','gift'],reveals:['surprise','quiet'],renewals:['payer','partner','none'],
       rules:'One pays, both unlock. A gift is one payment for the chosen period — your partner is never charged. '+
         'Renewal stays with the payer unless your partner personally accepts taking it over. '+
@@ -1369,6 +1376,239 @@ async function api(req,res,url){
     }catch(e){ return json(res,409,{error:e.message}); }
     return json(res,200,{game:gameView((await db.prepare('SELECT * FROM ludo_games WHERE id=?').get(g.id)))}); })); }
 
+
+  // --- Shed & Spark (cards) + Word Arch (words): same romantic pattern ---
+  const GAME_KINDS={
+    cards:{engine:Cards,label:'Shed & Spark',
+      scoreOf:s=>Cards.scoreOf(s),
+      viewState:(s,me)=>({myHand:s.hands[me],handCounts:s.hands.map(h=>h.length),
+        deckCount:s.deck.length,top:Cards.top(s),discardCount:s.discard.length,
+        activeSuit:s.activeSuit,pendingDraw:s.pendingDraw,turn:s.turn,winner:s.winner,
+        log:s.log,legalCards:Cards.legalCards(s,me)}),
+      fresh:firstTurn=>Cards.newGame(Math.random,firstTurn),
+      act:(s,me,body)=>{
+        if(body.type==='play') return Cards.play(s,me,String(body.cardId||''),body.suit);
+        if(body.type==='draw') return Cards.draw(s,me);
+        if(body.type==='concede') return Cards.concede(s,me);
+        throw new Error('Unknown move.'); },
+      moment:(result,me,name)=>result.effect==='market'
+        ?{type:'market',by:me,text:`${name} played Market — partner draws.`}
+        :result.effect==='pick2'||result.effect==='pick3'
+        ?{type:'pick',by:me,text:`${name} played a pick card.`}:null,
+      memoryBody:(s,winnerName)=>`${winnerName} shed the last card. Final hand values ${Cards.scoreOf(s).handValues.join('–')}. Still us.`},
+    words:{engine:Words,label:'Word Arch',
+      scoreOf:s=>Words.scoreOf(s),
+      viewState:(s,me)=>({board:s.board,myRack:s.racks[me],
+        rackCounts:s.racks.map(r=>r.length),bagCount:s.bag.length,
+        scores:s.scores,turn:s.turn,winner:s.winner,scoreless:s.scoreless,
+        lastMove:s.lastMove,log:s.log,values:Words.VALUES,premium:Words.PREMIUM}),
+      fresh:firstTurn=>Words.newGame(Math.random,firstTurn),
+      act:(s,me,body)=>{
+        if(body.type==='play') return Words.play(s,me,body.placements);
+        if(body.type==='pass') return Words.pass(s,me);
+        if(body.type==='exchange') return Words.exchange(s,me,body.letters);
+        if(body.type==='concede') return Words.concede(s,me);
+        throw new Error('Unknown move.'); },
+      moment:(result,me,name)=>result.bingo
+        ?{type:'bingo',by:me,text:`${name} used all 7 tiles in one play!`}
+        :(result.score>=30?{type:'bigword',by:me,
+          text:`${name} scored ${result.score} in one play.`}:null),
+      memoryBody:(s,winnerName)=>winnerName
+        ?`${winnerName} won Word Arch ${s.scores.join('–')}. Still us.`
+        :`Word Arch ended ${s.scores.join('–')} — a perfect draw. Still us.`},
+  };
+  const gameMatch=p.match(/^\/api\/games\/(cards|words)(?:\/(current|history|rematch|rematch\/accept|rematch\/decline|save-memory|action|line))?$/);
+  if(gameMatch){
+    const kind=gameMatch[1], sub=gameMatch[2]||'', K=GAME_KINDS[kind];
+    if(!(await needCouple()))return;
+    const current=async()=>(await db.prepare(
+      'SELECT * FROM couple_games WHERE couple_id=? AND kind=? ORDER BY id DESC LIMIT 1')
+      .get(user.couple_id,kind));
+    const view=g=>{ if(!g) return null;
+      const raw=safeJson(g.state,null);
+      const me=user.id===g.p0?0:1;
+      const valid=K.engine.validState(raw);
+      const s=valid?raw:K.fresh(0);
+      const messagesRaw=safeJson(g.taunts||'[]',[]);
+      const momentsRaw=safeJson(g.moments||'[]',[]);
+      const winnerId=s.winner===0||s.winner===1?(s.winner===0?g.p0:g.p1):null;
+      return {id:g.id,kind,label:K.label,p0:g.p0,p1:g.p1,myPlayer:me,
+        state:K.viewState(s,me),corrupt:!valid,
+        messages:Array.isArray(messagesRaw)?messagesRaw:[],
+        stake:g.stake||null,
+        status:g.status||(s.winner!==null?'finished':'playing'),
+        winnerId,draw:s.winner==='draw',
+        score:g.score?safeJson(g.score,K.scoreOf(s)):K.scoreOf(s),
+        moments:Array.isArray(momentsRaw)?momentsRaw:[],
+        finishedAt:g.finished_at||null,rematchOf:g.rematch_of||null,
+        rematch:g.rematch_by?{requestedBy:g.rematch_by,
+          stake:g.rematch_stake||g.stake||null,
+          loserFirst:g.rematch_loser_first!==0}:null}; };
+    const notifyGame=(event,g,extra={})=>AdminNotify.fire(AdminNotify.notify(db,
+      event,`${event}:${kind}:${g.id}`,`Ayanfe ${K.label} ${event==='game_started'?'game started':'game finished'}`,
+      {kind,gameId:g.id,coupleId:user.couple_id,...extra}));
+    if(sub==='current'&&m==='GET')
+      return json(res,200,{game:view((await current()))});
+    if(sub==='history'&&m==='GET'){
+      const rows=(await db.prepare(`SELECT * FROM couple_games WHERE couple_id=? AND kind=?
+        AND (status='finished' OR winner_id IS NOT NULL) ORDER BY id DESC`).all(user.couple_id,kind));
+      const partner=(await partnerOf(user));
+      const games=await Promise.all(rows.map(async g=>{ const v=view(g);
+        return {id:g.id,kind,winnerId:v.winnerId,draw:v.draw,
+          winnerName:v.winnerId?(await nameOf(v.winnerId)):null,
+          iWon:v.winnerId===user.id,stake:v.stake,score:v.score,
+          moments:v.moments,finishedAt:v.finishedAt,rematchOf:v.rematchOf,
+          messages:v.messages.slice(-3)}; }));
+      const wins={[user.id]:games.filter(g=>g.winnerId===user.id).length,
+        [partner.id]:games.filter(g=>g.winnerId===partner.id).length};
+      let streak=0,streakWho=null;
+      for(const g of games){ if(!g.winnerId) break;
+        if(streakWho===null){streakWho=g.winnerId;streak=1;}
+        else if(g.winnerId===streakWho) streak++; else break; }
+      return json(res,200,{games,played:games.length,wins,
+        winStreak:streak?{who:streakWho,whoName:(await nameOf(streakWho)),count:streak}:null,
+        memories:(await db.prepare('SELECT * FROM memories WHERE couple_id=? ORDER BY id DESC LIMIT 20').all(user.couple_id))}); }
+    if(sub===''&&m==='POST'){
+      const stake=cleanOrNull(body.stake,140);
+      const outcome=(await tx(async ()=>{ if(!(await stillInCouple())) return 'gone';
+        const existing=(await current());
+        if(existing&&existing.status==='playing'){
+          if(body.fresh!==true) return 'playing';
+          (await db.prepare("UPDATE couple_games SET status='abandoned',updated_at=CURRENT_TIMESTAMP WHERE id=?")
+            .run(existing.id)); }
+        const partner=(await partnerOf(user));
+        const id=(await db.prepare(`INSERT INTO couple_games(couple_id,kind,p0,p1,state,stake,status)
+          VALUES(?,?,?,?,?,?,'playing')`)
+          .run(user.couple_id,kind,user.id,partner.id,JSON.stringify(K.fresh(0)),stake)).lastInsertRowid;
+        return id; }));
+      if(outcome==='gone') return json(res,409,{error:'Connect with your partner first (Us tab).'});
+      if(outcome==='playing') return json(res,409,{error:'A game is already in play — finish it, or start fresh to abandon it.'});
+      const g=(await db.prepare('SELECT * FROM couple_games WHERE id=?').get(outcome));
+      notifyGame('game_started',g);
+      return json(res,201,{game:view(g)}); }
+    if(sub==='rematch'&&m==='POST'){
+      const outcome=(await tx(async ()=>{ if(!(await stillInCouple())) return 'gone';
+        const g=(await current()); if(!g) return 'missing';
+        const s=safeJson(g.state,{});
+        if(s.winner===null||s.winner===undefined) return 'playing';
+        if(g.rematch_by&&g.rematch_by!==user.id) return 'partner-asked';
+        (await db.prepare('UPDATE couple_games SET rematch_by=?,rematch_stake=?,rematch_loser_first=? WHERE id=?')
+          .run(user.id,cleanOrNull(body.stake,140)||g.stake||null,body.loserFirst===false?0:1,g.id));
+        return g.id; }));
+      if(outcome==='gone') return json(res,409,{error:'Connect with your partner first (Us tab).'});
+      if(outcome==='missing') return json(res,404,{error:'No game yet — start one.'});
+      if(outcome==='playing') return json(res,409,{error:'Finish this game first, my love. Then rematch.'});
+      if(outcome==='partner-asked') return json(res,409,{error:'Your love already asked for a rematch — accept it below.'});
+      return json(res,200,{game:view((await db.prepare('SELECT * FROM couple_games WHERE id=?').get(outcome))),
+        note:'Rematch asked. It starts when your love accepts — nobody is dragged into a game.'}); }
+    if(sub==='rematch/accept'&&m==='POST'){
+      const outcome=(await tx(async ()=>{ if(!(await stillInCouple())) return 'gone';
+        const g=(await current()); if(!g||!g.rematch_by) return 'none';
+        if(g.rematch_by===user.id) return 'mine';
+        const s=safeJson(g.state,{});
+        if(s.winner===null||s.winner===undefined) return 'none';
+        const loser=(s.winner===0||s.winner===1)?1-s.winner:(g.rematch_by===g.p0?1:0);
+        const first=g.rematch_loser_first!==0?loser:0;
+        const claim=(await db.prepare('UPDATE couple_games SET rematch_by=NULL WHERE id=? AND rematch_by=?')
+          .run(g.id,g.rematch_by));
+        if(!claim.changes) return 'none';
+        return (await db.prepare(`INSERT INTO couple_games(couple_id,kind,p0,p1,state,stake,status,rematch_of)
+          VALUES(?,?,?,?,?,?,'playing',?)`)
+          .run(user.couple_id,kind,g.p0,g.p1,JSON.stringify(K.fresh(first)),
+            g.rematch_stake||g.stake||null,g.id)).lastInsertRowid; }));
+      if(outcome==='gone') return json(res,409,{error:'Connect with your partner first (Us tab).'});
+      if(outcome==='none') return json(res,409,{error:'No rematch waiting.'});
+      if(outcome==='mine') return json(res,403,{error:'Your love has to accept your rematch — that is the romance of it.'});
+      const g=(await db.prepare('SELECT * FROM couple_games WHERE id=?').get(outcome));
+      notifyGame('game_started',g);
+      return json(res,201,{game:view(g)}); }
+    if(sub==='rematch/decline'&&m==='POST'){
+      const outcome=(await tx(async ()=>{ if(!(await stillInCouple())) return 'gone';
+        const g=(await current());
+        if(!g||!g.rematch_by) return 'none';
+        const mine=g.rematch_by===user.id;
+        (await db.prepare('UPDATE couple_games SET rematch_by=NULL WHERE id=? AND rematch_by=?').run(g.id,g.rematch_by));
+        return mine?'withdrawn':'declined'; }));
+      if(outcome==='gone') return json(res,409,{error:'Connect with your partner first (Us tab).'});
+      if(outcome==='none') return json(res,409,{error:'No rematch waiting to decline.'});
+      return json(res,200,{game:view((await current())),
+        note:outcome==='withdrawn'?'Rematch request withdrawn.':'Rematch declined kindly. The winner keeps bragging rights — for now.'}); }
+    if(sub==='save-memory'&&m==='POST'){
+      const outcome=(await tx(async ()=>{ if(!(await stillInCouple())) return {code:'gone'};
+        const g=(await current()); if(!g) return {code:'missing'};
+        const s=safeJson(g.state,null);
+        if(!K.engine.validState(s)||s.winner===null) return {code:'playing'};
+        const ref=`${kind}:${g.id}`;
+        const already=(await db.prepare('SELECT * FROM memories WHERE game_ref=?').get(ref));
+        if(already) return {code:'already',memory:already};
+        const winnerId=(s.winner===0||s.winner===1)?(s.winner===0?g.p0:g.p1):null;
+        const winnerName=winnerId?(await nameOf(winnerId)):null;
+        const title=winnerName?`${K.label} night — ${winnerName} won${g.stake?` (${g.stake})`:''}`
+          :`${K.label} night — a perfect draw${g.stake?` (${g.stake})`:''}`;
+        const bodyText=cleanText(body.note,500,{multiline:true})||K.memoryBody(s,winnerName);
+        const id=(await db.prepare(`INSERT INTO memories(couple_id,kind,title,body,game_ref,created_by)
+          VALUES(?,'game',?,?,?,?)`).run(user.couple_id,title,bodyText,ref,user.id)).lastInsertRowid;
+        return {code:'saved',memory:(await db.prepare('SELECT * FROM memories WHERE id=?').get(id))}; }));
+      if(outcome.code==='gone') return json(res,409,{error:'Connect with your partner first (Us tab).'});
+      if(outcome.code==='missing') return json(res,404,{error:'No game to save.'});
+      if(outcome.code==='playing') return json(res,409,{error:'Finish the game first, then save the memory.'});
+      if(outcome.code==='already') return json(res,409,{error:'That game is already saved in your memories.',memory:outcome.memory});
+      return json(res,201,{memory:outcome.memory}); }
+    if((sub==='action'||sub==='line')&&m==='POST'){
+      return (await tx(async ()=>{
+        if(!(await stillInCouple())) return json(res,409,{error:'Connect with your partner first (Us tab).'});
+        const g=(await current()); if(!g) return json(res,404,{error:'No game yet — start one.'});
+        if(user.id!==g.p0&&user.id!==g.p1) return json(res,404,{error:'No game yet — start one.'});
+        const me=user.id===g.p0?0:1;
+        if(sub==='line'){
+          const messagesRaw=safeJson(g.taunts||'[]',[]);
+          const messages=Array.isArray(messagesRaw)?messagesRaw:[];
+          if(body.category!==undefined&&body.category!=='free'&&
+             !(typeof body.category==='string'&&Object.hasOwn(C.ROMANTIC_LINES,body.category)))
+            return json(res,400,{error:'Pick one of the romantic lines, or write your own.'});
+          let text=cleanText(body.text,200)||'',category=body.category||'free';
+          if(body.index!==undefined){ const lines=category!=='free'?C.ROMANTIC_LINES[category]:null;
+            if(!lines||!isInt(body.index)||body.index<0||body.index>=lines.length)
+              return json(res,400,{error:'Pick one of the romantic lines, or write your own.'});
+            text=lines[body.index]; }
+          if(!text) return json(res,400,{error:'Say something sweet first.'});
+          messages.push({by:user.special_name||user.name,byId:user.id,text,category,at:new Date().toISOString()});
+          (await db.prepare('UPDATE couple_games SET taunts=?,updated_at=CURRENT_TIMESTAMP WHERE id=?')
+            .run(JSON.stringify(messages.slice(-50)),g.id));
+          return json(res,200,{game:view((await db.prepare('SELECT * FROM couple_games WHERE id=?').get(g.id)))}); }
+        const s=safeJson(g.state,null);
+        if(!K.engine.validState(s)) return json(res,409,{error:'corrupt game state'});
+        let result;
+        try{ result=K.act(s,me,body); }
+        catch(e){ return json(res,409,{error:e.message}); }
+        const ns=result.state;
+        const momentsRaw=safeJson(g.moments||'[]',[]);
+        const moments=Array.isArray(momentsRaw)?momentsRaw:[];
+        const mo=K.moment(result,me,user.special_name||user.name);
+        if(mo) moments.push({...mo,by:user.id,byName:user.special_name||user.name,
+          at:new Date().toISOString()});
+        if(ns.winner!==null){
+          const winnerId=(ns.winner===0||ns.winner===1)?(ns.winner===0?g.p0:g.p1):null;
+          moments.push({type:'win',by:winnerId,
+            byName:winnerId?(await nameOf(winnerId)):null,
+            text:winnerId?`${(await nameOf(winnerId))} won ${K.label}${g.stake?` — stake: ${g.stake}`:''}.`
+              :`${K.label} ended in a draw.`,
+            at:new Date().toISOString()});
+          (await db.prepare(`UPDATE couple_games SET state=?,moments=?,status='finished',
+            winner_id=?,score=?,finished_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+            .run(JSON.stringify(ns),JSON.stringify(moments.slice(-50)),winnerId,
+              JSON.stringify(K.scoreOf(ns)),g.id));
+          notifyGame('game_finished',g,{winnerId:winnerId||0,draw:ns.winner==='draw'?1:0});
+        } else {
+          (await db.prepare('UPDATE couple_games SET state=?,moments=?,updated_at=CURRENT_TIMESTAMP WHERE id=?')
+            .run(JSON.stringify(ns),JSON.stringify(moments.slice(-50)),g.id));
+        }
+        return json(res,200,{game:view((await db.prepare('SELECT * FROM couple_games WHERE id=?').get(g.id))),
+          result:{score:result.score??null,words:result.words||null,
+            effect:result.effect||null,drawn:result.drawn??null}}); })); }
+    return json(res,404,{error:'Not found.'});
+  }
+
   // --- care (default private; partner sees only what is shared) ---
   const careView=async (uid)=>{ const raw=(await db.prepare('SELECT * FROM care_settings WHERE user_id=?').get(uid))
       ||{sharing:'private',cycle_len:28,period_len:5};
@@ -1487,7 +1727,8 @@ async function api(req,res,url){
         priceLocked:Founding.priceLockActive(fRow,premActive)}:pl);
     return json(res,200,{premium:premActive,premiumUntil:(await premiumUntilFor(user)),
       plans,founding:Founding.view(fRow,premActive),foundingOffer:(await Founding.offerView(db)),
-      romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,gifts:await Promise.all(visible.map(async g=>(await giftView(g,user)))),
+      romanticLines:C.ROMANTIC_LINES,gameStakes:C.GAME_STAKES,
+    games:[{kind:'ludo',label:'Ludo'},{kind:'cards',label:'Shed & Spark'},{kind:'words',label:'Word Arch'}],gifts:await Promise.all(visible.map(async g=>(await giftView(g,user)))),
       paymentsConfigured:!!process.env.SQUAD_SECRET_KEY}); }
   if(p==='/api/premium/founding/roll-call'&&m==='POST'){ if(!needAuth())return;
     if(typeof body.optIn!=='boolean')
@@ -1884,7 +2125,8 @@ async function api(req,res,url){
       blocks:(await db.prepare('SELECT blocked_id,created_at FROM blocks WHERE blocker_id=?').all(user.id)),
       memories:user.couple_id?(await db.prepare('SELECT * FROM memories WHERE couple_id=?').all(user.couple_id)):[],
       couple:user.couple_id?(await db.prepare('SELECT id,start_date,created_at FROM couples WHERE id=?').get(user.couple_id)):null,
-      ludoGames:user.couple_id?(await db.prepare('SELECT id,p0,p1,stake,status,winner_id,score,moments,taunts,finished_at,rematch_of FROM ludo_games WHERE couple_id=?').all(user.couple_id)):[]};
+      ludoGames:user.couple_id?(await db.prepare('SELECT id,p0,p1,stake,status,winner_id,score,moments,taunts,finished_at,rematch_of FROM ludo_games WHERE couple_id=?').all(user.couple_id)):[],
+      coupleGames:user.couple_id?(await db.prepare('SELECT id,kind,p0,p1,stake,status,winner_id,score,moments,taunts,finished_at,rematch_of FROM couple_games WHERE couple_id=?').all(user.couple_id)):[]};
     return json(res,200,data,{'Content-Disposition':'attachment; filename="ayanfe-export.json"'}); }
   if(p==='/api/account'&&m==='DELETE'){ if(!needAuth())return;
     if(body.confirm!=='DELETE') return json(res,400,{error:'Type DELETE to confirm.'});
